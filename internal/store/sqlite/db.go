@@ -32,7 +32,7 @@ func BuildDSN(dbPath string) string {
 func Open(dbPath string) (*DB, error) {
 	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file::memory:") {
 		if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0755); err != nil {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("failed to create db directory: %w", err)
 			}
 		}
@@ -64,6 +64,15 @@ func Open(dbPath string) (*DB, error) {
 	if err := Migrate(db); err != nil {
 		rawDB.Close()
 		return nil, fmt.Errorf("failed to apply migrations: %w", err)
+	}
+
+	// The database holds OAuth refresh tokens: keep it (and its WAL/SHM side files) private to the owner.
+	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+			if fi, statErr := os.Stat(p); statErr == nil && fi.Mode().Perm()&0o077 != 0 {
+				_ = os.Chmod(p, 0o600)
+			}
+		}
 	}
 
 	return db, nil

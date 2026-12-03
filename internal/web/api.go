@@ -647,17 +647,17 @@ func (a *APIHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.cfgMu.Lock()
+	// Always start from the config as it is on disk right now, so saving from the dashboard never wipes
+	// edits made to config.json (rules, priority, peer sync...) after this process started.
 	var currentCfg *config.Config
-	if a.appConfig != nil {
+	if disk, err := config.LoadDiskConfig(); err == nil && disk != nil {
+		currentCfg = disk
+	} else if a.appConfig != nil {
 		currentCfg = a.appConfig
 	} else {
-		loaded, err := config.Load()
-		if err != nil || loaded == nil {
-			loaded = config.DefaultConfig()
-		}
-		currentCfg = loaded
-		a.appConfig = loaded
+		currentCfg = config.DefaultConfig()
 	}
+	a.appConfig = currentCfg
 
 	if req.ModelPrimary != nil {
 		if trimmed := strings.TrimSpace(*req.ModelPrimary); trimmed != "" {

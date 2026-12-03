@@ -42,6 +42,11 @@ type modelsPayload struct {
 		DisplayName      string `json:"displayName"`
 		Recommended      bool   `json:"recommended"`
 		SupportsThinking bool   `json:"supportsThinking"`
+		Disabled         bool   `json:"disabled"`
+		QuotaInfo        *struct {
+			RemainingFraction *float64 `json:"remainingFraction"`
+			ResetTime         string   `json:"resetTime"`
+		} `json:"quotaInfo"`
 	} `json:"models"`
 	DefaultAgentModelID string `json:"defaultAgentModelId"`
 	AgentModelSorts     []struct {
@@ -322,7 +327,11 @@ func extractModels(p *modelsPayload) ([]*domain.ModelInfo, error) {
 					DisplayName: dName,
 					Category:    categorizeModelID(mid),
 					Recommended: isRecGroup || modelMeta.Recommended,
+					Disabled:    modelMeta.Disabled,
 				})
+				if q := modelMeta.QuotaInfo; q != nil {
+					applyQuotaInfo(result[len(result)-1], q.RemainingFraction, q.ResetTime)
+				}
 			}
 		}
 	}
@@ -346,7 +355,11 @@ func extractModels(p *modelsPayload) ([]*domain.ModelInfo, error) {
 			DisplayName: dName,
 			Category:    categorizeModelID(mid),
 			Recommended: modelMeta.Recommended,
+			Disabled:    modelMeta.Disabled,
 		})
+		if q := modelMeta.QuotaInfo; q != nil {
+			applyQuotaInfo(result[len(result)-1], q.RemainingFraction, q.ResetTime)
+		}
 	}
 
 	return result, nil
@@ -438,5 +451,19 @@ func DefaultModelCatalog() []*domain.ModelInfo {
 		{ID: "claude-sonnet-4-6", DisplayName: "Claude Sonnet 4.6 (Thinking)", Category: "claude_gpt", Recommended: true},
 		{ID: "claude-opus-4-6-thinking", DisplayName: "Claude Opus 4.6 (Thinking)", Category: "claude_gpt", Recommended: true},
 		{ID: "gpt-oss-120b-medium", DisplayName: "GPT-OSS 120B (Medium)", Category: "claude_gpt", Recommended: true},
+	}
+}
+
+// applyQuotaInfo copies Google's per-model quota into a ModelInfo: when the model reports no remaining
+// fraction (0) and a future reset time, the account cannot use that model until then.
+func applyQuotaInfo(mi *domain.ModelInfo, remaining *float64, resetTime string) {
+	if mi == nil || resetTime == "" {
+		return
+	}
+	if remaining != nil && *remaining > 0 {
+		return
+	}
+	if t, err := time.Parse(time.RFC3339, resetTime); err == nil && t.After(time.Now()) {
+		mi.QuotaExhaustedUntil = t
 	}
 }

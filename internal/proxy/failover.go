@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/config"
@@ -141,6 +142,37 @@ type FailoverEngine struct {
 	mu            sync.RWMutex
 	accountStates map[string]*accountFallbackState
 	quotaCache    map[string][]cachedQuotaBucket
+
+	// Entitlement-aware failover (see model_availability.go). Guarded by availMu,
+	// which is always acquired after f.mu and never held across I/O.
+	// Per-model fallback rules and account priority (see fallback_rules.go, priority.go).
+	rules                []fallbackRule
+	priority             map[string]int
+	forcePrimaryDisabled bool
+	paidOnlyKeys         atomic.Value // map[string]bool
+	ruleKeys             atomic.Value // []string
+	continueWith         []string     // last-resort models (set at construction)
+
+	// Routing state, each guarded by its own mutex (always acquired after f.mu, never held across I/O).
+	exhMu      sync.Mutex
+	exhausted  map[string]map[string]time.Time
+	lastCat    ModelCategory
+	lastModelK string
+	explained  map[string]time.Time
+	recent404  map[string]map[string]time.Time
+
+	acctMu      sync.Mutex
+	acctCache   []*domain.Account
+	acctCacheAt time.Time
+
+	markListener func(email, key string, until time.Time)
+	bucketMu     sync.Mutex
+	bucketSnaps  map[string]*bucketSnap
+
+	modelLister   ModelLister
+	availMu       sync.Mutex
+	modelAvail    map[string]*modelAvailEntry
+	availInflight map[string]struct{}
 }
 
 // NewFailoverEngine constructs a new FailoverEngine with optional functional configuration options.
@@ -164,6 +196,11 @@ func NewFailoverEngine(
 
 	for _, opt := range opts {
 		opt(f)
+	}
+	// Warm the entitlement cache in the background so the first routing decisions already know which
+	// accounts can serve which model families.
+	if f.modelLister != nil && f.accountRepo != nil {
+		go f.prefetchPoolAvailability(context.Background())
 	}
 	return f
 }
@@ -579,47 +616,17 @@ func (f *FailoverEngine) getAccountBucketsLocked(ctx context.Context, accountID 
 		return nil
 	}
 
-	cached := make([]cachedQuotaBucket, 0, len(dbBuckets))
-	for _, b := range dbBuckets {
-		if b == nil {
-			continue
-		}
-		cat := CategorizeModel(b.BucketID)
-		if cat == CategoryUnknown {
-			cat = CategorizeModel(b.DisplayName)
-		}
-		if cat == CategoryUnknown {
-			if MatchesBucket(b, CategoryClaudeGPT) {
-				cat = CategoryClaudeGPT
-			} else if MatchesBucket(b, CategoryGemini) {
-				cat = CategoryGemini
-			}
-		}
-
-		bidLower := strings.ToLower(b.BucketID)
-		dnameLower := strings.ToLower(b.DisplayName)
-		cleanModel := strings.ToLower(NormalizeModelName(b.BucketID))
-		hasPro := strings.Contains(bidLower, "pro") || strings.Contains(dnameLower, "pro")
-		hasFlash := strings.Contains(bidLower, "flash") || strings.Contains(dnameLower, "flash")
-
-		cached = append(cached, cachedQuotaBucket{
-			category:          cat,
-			bucketIDLower:     bidLower,
-			displayNameLower:  dnameLower,
-			modelNameLower:    cleanModel,
-			hasPro:            hasPro,
-			hasFlash:          hasFlash,
-			remainingFraction: b.RemainingFraction,
-			remainingAmount:   b.RemainingAmount,
-			resetTime:         b.ResetTime,
-		})
-	}
+	cached := buildCachedBuckets(dbBuckets)
 	f.quotaCache[accountID] = cached
 	return cached
 }
 
 func (f *FailoverEngine) hasSecondaryQuotaLocked(ctx context.Context, acc *domain.Account, state *accountFallbackState) bool {
 	if state != nil && state.secondaryExhausted {
+		return false
+	}
+	// Never fall back to a model family this account is not entitled to (e.g. Claude on consumer accounts).
+	if !f.accountServesCategory(acc.ID, f.secondaryCat) {
 		return false
 	}
 	buckets := f.getAccountBucketsLocked(ctx, acc.ID)
@@ -802,6 +809,11 @@ func (f *FailoverEngine) PredictiveCheck(
 	if state != nil && state.secondaryExhausted {
 		secondaryAvailable = false
 	}
+	// Entitlement guard: warm the cache off the hot path, fail open until it is known.
+	f.ensureModelAvailabilityAsync(acc)
+	if secondaryAvailable && !f.accountServesCategory(acc.ID, secCat) {
+		secondaryAvailable = false
+	}
 	if secondaryAvailable && len(buckets) > 0 {
 		for i := range buckets {
 			b := &buckets[i]
@@ -874,6 +886,16 @@ func (f *FailoverEngine) HandleExhaustion(
 	acc *domain.Account,
 	failedModel string,
 ) (action FailoverAction, targetModel string, nextAcc *domain.Account, err error) {
+	return f.HandleExhaustionKind(ctx, acc, failedModel, KindQuota)
+}
+
+// HandleExhaustionKind is HandleExhaustion with the cause of the failure (quota 429 vs capacity 503).
+func (f *FailoverEngine) HandleExhaustionKind(
+	ctx context.Context,
+	acc *domain.Account,
+	failedModel string,
+	kind ExhaustionKind,
+) (action FailoverAction, targetModel string, nextAcc *domain.Account, err error) {
 	if acc == nil {
 		return ActionNone, "", nil, domain.ErrAccountNotFound
 	}
@@ -883,6 +905,8 @@ func (f *FailoverEngine) HandleExhaustion(
 
 	// Prefetch quota outside lock so slow I/O doesn't block critical section
 	f.ensureQuotaBucketsPrefetched(ctx, acc.ID)
+	f.ensureModelAvailability(ctx, acc)
+	f.prefetchPoolAvailability(ctx)
 
 	var eventsToEmit []*domain.ProxyEvent
 	defer func() {
@@ -898,14 +922,25 @@ func (f *FailoverEngine) HandleExhaustion(
 	secondary := f.effectiveSecondaryModel()
 
 	// 1. Anti-stampede check: Did another concurrent request already rotate away from acc?
-	currentActive, err := f.accountRepo.GetActive(ctx)
-	if err == nil && currentActive != nil && currentActive.ID != acc.ID && currentActive.IsAvailable() {
-		return ActionRotateAccount, primary, currentActive, nil
+	routed := f.routingEnabledLocked()
+	if !routed {
+		currentActive, err := f.accountRepo.GetActive(ctx)
+		if err == nil && currentActive != nil && currentActive.ID != acc.ID && currentActive.IsAvailable() {
+			return ActionRotateAccount, primary, currentActive, nil
+		}
+	}
+
+	// 1b. Priority / per-model routing (opt-in): Gemini on every account in priority order first,
+	// Claude only once the Gemini model is unavailable pool-wide.
+	if routed && strings.TrimSpace(failedModel) != "" {
+		if act, tgt, route, rErr, handled := f.handleRoutedExhaustionLocked(ctx, acc, failedModel, kind, &eventsToEmit); handled {
+			return act, tgt, route, rErr
+		}
 	}
 
 	// 2. If fallback is disabled or no model was requested, rotate immediately to next account
 	if !f.fallbackSecondaryEnabled || strings.TrimSpace(failedModel) == "" {
-		next, rotErr := f.rotateAccountLocked(ctx, acc, &eventsToEmit)
+		next, rotErr := f.rotateAccountLocked(ctx, acc, &eventsToEmit, failedModel)
 		if rotErr != nil {
 			return ActionRotateAccount, primary, nil, rotErr
 		}
@@ -997,7 +1032,7 @@ func (f *FailoverEngine) HandleExhaustion(
 		f.markModelExhaustedLocked(acc.ID, secondary, secReset)
 	}
 
-	next, rotErr := f.rotateAccountLocked(ctx, acc, &eventsToEmit)
+	next, rotErr := f.rotateAccountLocked(ctx, acc, &eventsToEmit, failedModel)
 	if rotErr != nil {
 		return ActionRotateAccount, primary, nil, rotErr
 	}
@@ -1029,6 +1064,7 @@ func (f *FailoverEngine) rotateAccountLocked(
 	ctx context.Context,
 	exhaustedAcc *domain.Account,
 	eventsToEmit *[]*domain.ProxyEvent,
+	failedModel ...string,
 ) (*domain.Account, error) {
 	emit := func(ev *domain.ProxyEvent) {
 		if eventsToEmit != nil {
@@ -1069,7 +1105,11 @@ func (f *FailoverEngine) rotateAccountLocked(
 	})
 
 	// 3. Find next available account
-	nextAcc, err := f.accountRepo.GetNextAvailable(ctx, exhaustedAcc.ID)
+	var model string
+	if len(failedModel) > 0 {
+		model = failedModel[0]
+	}
+	nextAcc, err := f.nextAvailableForModelLocked(ctx, exhaustedAcc.ID, model)
 	if err != nil || nextAcc == nil {
 		// Pool is completely exhausted
 		emit(&domain.ProxyEvent{
@@ -1086,6 +1126,7 @@ func (f *FailoverEngine) rotateAccountLocked(
 	}
 
 	// 4. Set next account active atomically
+	defer f.invalidateAccounts()
 	if err := f.accountRepo.SetActive(ctx, nextAcc.ID); err != nil {
 		return nil, fmt.Errorf("failed to set active account to %s: %w", nextAcc.ID, err)
 	}
@@ -1122,4 +1163,49 @@ func (f *FailoverEngine) emitEvent(event *domain.ProxyEvent) {
 		defer cancel()
 		_ = f.eventRepo.Record(ctx, event)
 	}
+}
+
+type bucketSnap struct {
+	at      time.Time
+	buckets []cachedQuotaBucket
+}
+
+// buildCachedBuckets normalizes persisted quota buckets into the engine's in-memory form.
+func buildCachedBuckets(dbBuckets []*domain.QuotaBucket) []cachedQuotaBucket {
+	cached := make([]cachedQuotaBucket, 0, len(dbBuckets))
+	for _, b := range dbBuckets {
+		if b == nil {
+			continue
+		}
+		cat := CategorizeModel(b.BucketID)
+		if cat == CategoryUnknown {
+			cat = CategorizeModel(b.DisplayName)
+		}
+		if cat == CategoryUnknown {
+			if MatchesBucket(b, CategoryClaudeGPT) {
+				cat = CategoryClaudeGPT
+			} else if MatchesBucket(b, CategoryGemini) {
+				cat = CategoryGemini
+			}
+		}
+
+		bidLower := strings.ToLower(b.BucketID)
+		dnameLower := strings.ToLower(b.DisplayName)
+		cleanModel := strings.ToLower(NormalizeModelName(b.BucketID))
+		hasPro := strings.Contains(bidLower, "pro") || strings.Contains(dnameLower, "pro")
+		hasFlash := strings.Contains(bidLower, "flash") || strings.Contains(dnameLower, "flash")
+
+		cached = append(cached, cachedQuotaBucket{
+			category:          cat,
+			bucketIDLower:     bidLower,
+			displayNameLower:  dnameLower,
+			modelNameLower:    cleanModel,
+			hasPro:            hasPro,
+			hasFlash:          hasFlash,
+			remainingFraction: b.RemainingFraction,
+			remainingAmount:   b.RemainingAmount,
+			resetTime:         b.ResetTime,
+		})
+	}
+	return cached
 }

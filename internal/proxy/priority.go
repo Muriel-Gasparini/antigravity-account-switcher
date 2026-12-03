@@ -1,0 +1,800 @@
+package proxy
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/domain"
+)
+
+const (
+	bucketSnapTTL = 20 * time.Second
+	holdDefault   = 10 * time.Minute
+	holdMin       = time.Minute
+	holdMax       = 30 * time.Minute
+	capacityHold  = 3 * time.Minute
+)
+
+// ExhaustionKind distinguishes why an upstream attempt failed.
+type ExhaustionKind int
+
+const (
+	// KindQuota is a 429 / RESOURCE_EXHAUSTED: the account's quota for the model family is spent.
+	KindQuota ExhaustionKind = iota
+	// KindCapacity is a 503 "No capacity available for model X": that model is unavailable to that account right now.
+	KindCapacity
+	// KindUnavailable is a 404 NOT_FOUND for a generation request: the account is not entitled to that model.
+	KindUnavailable
+)
+
+// unavailableHold is how long an account that answered 404 for a model is skipped for that model.
+const unavailableHold = 30 * time.Minute
+
+// notFoundStormAccounts: this many distinct accounts answering 404 for the same model within
+// notFoundStormWindow is treated as a Google-side outage, not missing entitlements.
+const (
+	notFoundStormAccounts = 3
+	notFoundStormWindow   = 2 * time.Minute
+)
+
+// WithAccountPriority orders account selection: listed e-mails first (in the given order), every other
+// account afterwards (least recently used first).
+func WithAccountPriority(emails []string) FailoverOption {
+	return func(f *FailoverEngine) {
+		f.priority = make(map[string]int, len(emails))
+		for i, e := range emails {
+			if e = strings.ToLower(strings.TrimSpace(e)); e != "" {
+				if _, dup := f.priority[e]; !dup {
+					f.priority[e] = i
+				}
+			}
+		}
+	}
+}
+
+// routingEnabledLocked reports whether priority / family-aware routing is active. It is opt-in
+// (account_priority or fallback_rules configured) so legacy single-pool setups behave as before.
+func (f *FailoverEngine) routingEnabledLocked() bool {
+	return len(f.priority) > 0 || len(f.rules) > 0
+}
+
+func (f *FailoverEngine) routingEnabled() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.routingEnabledLocked()
+}
+
+func catKey(cat ModelCategory) string { return "cat:" + cat.String() }
+func modelKey(k string) string        { return "model:" + k }
+
+// mark records that an account cannot serve a family ("cat:…") or a specific model ("model:…") until t.
+func (f *FailoverEngine) mark(accountID, key string, until time.Time) {
+	f.exhMu.Lock()
+	defer f.exhMu.Unlock()
+	if f.exhausted == nil {
+		f.exhausted = make(map[string]map[string]time.Time)
+	}
+	m := f.exhausted[accountID]
+	if m == nil {
+		m = make(map[string]time.Time)
+		f.exhausted[accountID] = m
+	}
+	m[key] = until
+}
+
+func (f *FailoverEngine) marked(accountID string, keys ...string) bool {
+	f.exhMu.Lock()
+	defer f.exhMu.Unlock()
+	m := f.exhausted[accountID]
+	now := time.Now()
+	for _, k := range keys {
+		if until, ok := m[k]; ok {
+			if now.Before(until) {
+				return true
+			}
+			delete(m, k)
+		}
+	}
+	return false
+}
+
+// freshBuckets returns the account's quota buckets, re-read from the database at most every bucketSnapTTL.
+func (f *FailoverEngine) freshBuckets(ctx context.Context, accountID string) []cachedQuotaBucket {
+	if f.quotaRepo == nil {
+		return nil
+	}
+	f.bucketMu.Lock()
+	if s, ok := f.bucketSnaps[accountID]; ok && time.Since(s.at) < bucketSnapTTL {
+		b := s.buckets
+		f.bucketMu.Unlock()
+		return b
+	}
+	f.bucketMu.Unlock()
+
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	db, err := f.quotaRepo.GetByAccountID(qCtx, accountID)
+	var built []cachedQuotaBucket
+	if err == nil {
+		built = buildCachedBuckets(db)
+	}
+	f.bucketMu.Lock()
+	if f.bucketSnaps == nil {
+		f.bucketSnaps = make(map[string]*bucketSnap)
+	}
+	f.bucketSnaps[accountID] = &bucketSnap{at: time.Now(), buckets: built}
+	f.bucketMu.Unlock()
+	return built
+}
+
+// holdFor picks how long an exhausted family stays blocked: until the soonest known reset, clamped.
+func (f *FailoverEngine) holdFor(ctx context.Context, accountID string, cat ModelCategory) time.Time {
+	now := time.Now().UTC()
+	var soonest time.Time
+	for _, b := range f.freshBuckets(ctx, accountID) {
+		if b.category != cat || !b.isExhausted() || b.resetTime.IsZero() || !b.resetTime.After(now) {
+			continue
+		}
+		if soonest.IsZero() || b.resetTime.Before(soonest) {
+			soonest = b.resetTime
+		}
+	}
+	if soonest.IsZero() {
+		return now.Add(holdDefault)
+	}
+	if min := now.Add(holdMin); soonest.Before(min) {
+		return min
+	}
+	if max := now.Add(holdMax); soonest.After(max) {
+		return max
+	}
+	return soonest
+}
+
+// eligible reports whether the account can currently serve the model family (and, when strictModel is
+// set, that exact model). modelK is an optional per-model block key.
+func (f *FailoverEngine) eligible(ctx context.Context, a *domain.Account, cat ModelCategory, strictModel, modelK string) bool {
+	return f.ineligibleReason(ctx, a, cat, strictModel, modelK) == ""
+}
+
+// ineligibleReason explains why an account cannot serve the family/model right now ("" = it can).
+func (f *FailoverEngine) ineligibleReason(ctx context.Context, a *domain.Account, cat ModelCategory, strictModel, modelK string) string {
+	if a == nil {
+		return "missing"
+	}
+	if a.Status == domain.AccountStatusDisabled || a.Status == domain.AccountStatusError {
+		return "status-" + string(a.Status)
+	}
+	if cat == CategoryUnknown {
+		return ""
+	}
+	if strictModel != "" {
+		if !f.accountKnownToServeModel(a.ID, strictModel) {
+			return "not-entitled:" + strictModel
+		}
+	} else if !f.accountServesCategory(a.ID, cat) {
+		return "not-entitled:" + cat.String()
+	}
+	if f.marked(a.ID, catKey(cat)) {
+		return "blocked:" + catKey(cat)
+	}
+	if modelK != "" && f.marked(a.ID, modelKey(modelK)) {
+		return "blocked:" + modelKey(modelK)
+	}
+	if cat == CategoryGemini && f.geminiQuotaOut(a.ID) {
+		return "gemini-quota-0%"
+	}
+	if f.isPaidOnlyKey(modelK) && f.knownFreeAccount(a.ID) {
+		return "paid-only"
+	}
+	buckets := f.freshBuckets(ctx, a.ID)
+	if a.Status == domain.AccountStatusExhausted && len(buckets) == 0 {
+		return "exhausted-no-quota-data"
+	}
+	now := time.Now().UTC()
+	for i := range buckets {
+		b := &buckets[i]
+		if b.category == cat && b.isExhausted() && !b.hasReset(now) {
+			return "quota-bucket-0%:" + b.bucketIDLower
+		}
+	}
+	return ""
+}
+
+// explainNoAccount logs, once per minute per model key, why no account could serve a model.
+func (f *FailoverEngine) explainNoAccount(ctx context.Context, accounts []*domain.Account, cat ModelCategory, strictModel, modelK, model string) {
+	k := "explain:" + model
+	f.exhMu.Lock()
+	if f.explained == nil {
+		f.explained = make(map[string]time.Time)
+	}
+	if time.Since(f.explained[k]) < time.Minute {
+		f.exhMu.Unlock()
+		return
+	}
+	f.explained[k] = time.Now()
+	f.exhMu.Unlock()
+	var parts []string
+	for _, a := range f.sortByPriority(accounts) {
+		r := f.ineligibleReason(ctx, a, cat, strictModel, modelK)
+		if r == "" {
+			r = "ok"
+		}
+		parts = append(parts, strings.SplitN(a.Email, "@", 2)[0]+"="+r)
+	}
+	log.Printf("route: no account can serve %s; %s", model, strings.Join(parts, " "))
+}
+
+func (f *FailoverEngine) priorityOf(a *domain.Account) int {
+	if idx, ok := f.priority[strings.ToLower(a.Email)]; ok {
+		return idx
+	}
+	return len(f.priority) + 1
+}
+
+// sortByPriority orders accounts: configured priority first, then least recently updated.
+func (f *FailoverEngine) sortByPriority(accounts []*domain.Account) []*domain.Account {
+	out := make([]*domain.Account, 0, len(accounts))
+	for _, a := range accounts {
+		if a != nil {
+			out = append(out, a)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		pi, pj := f.priorityOf(out[i]), f.priorityOf(out[j])
+		if pi != pj {
+			return pi < pj
+		}
+		return out[i].UpdatedAt.Before(out[j].UpdatedAt)
+	})
+	return out
+}
+
+// bestEligible returns the highest-priority account that can serve the family, skipping excludeID.
+func (f *FailoverEngine) bestEligible(ctx context.Context, accounts []*domain.Account, cat ModelCategory, excludeID, strictModel, modelK string) *domain.Account {
+	for _, a := range f.sortByPriority(accounts) {
+		if a.ID == excludeID {
+			continue
+		}
+		if f.eligible(ctx, a, cat, strictModel, modelK) {
+			return a
+		}
+	}
+	return nil
+}
+
+// PickAccount chooses the account a request should use, applying the configured priority order
+// (preferred accounts are returned to as soon as they have capacity again) and the per-model fallback
+// rules (Gemini on any account first; the Claude target only when no account can serve the Gemini model).
+// It returns the account and, when a rule already applies, the model the request must be rewritten to.
+func (f *FailoverEngine) PickAccount(ctx context.Context, active *domain.Account, model string) (*domain.Account, string) {
+	if f == nil || active == nil || !f.routingEnabled() {
+		return active, ""
+	}
+	accounts, err := f.listAccounts(ctx)
+	if err != nil || len(accounts) == 0 {
+		return active, ""
+	}
+
+	for _, a := range accounts {
+		f.ensureModelAvailabilityAsync(a) // non-blocking, deduplicated
+	}
+
+	f.mu.RLock()
+	rule := f.ruleForLocked(model)
+	fallbackOn := f.fallbackSecondaryEnabled
+	f.mu.RUnlock()
+
+	cat := CategorizeModel(model)
+	modelK := ""
+	if cat != CategoryUnknown {
+		f.mu.RLock()
+		modelK = f.routeKeyLocked(model)
+		f.mu.RUnlock()
+	}
+	modelLess := cat == CategoryUnknown
+	if modelLess {
+		// Model lists, quota and tier lookups: show the account that actually serves what the user last
+		// used (or the configured primary family before anything was sent), not a fixed favourite.
+		cat, modelK = f.lastUsed()
+		rule = nil
+	} else {
+		f.setLastUsed(cat, modelK)
+	}
+
+	best := f.bestEligible(ctx, accounts, cat, "", "", modelK)
+	if best == nil && !modelLess {
+		f.explainNoAccount(ctx, accounts, cat, "", modelK, model)
+	}
+	if best == nil && !modelLess && fallbackOn {
+		if cand, tgt := f.firstServableTarget(ctx, accounts, f.continuationTargets(rule, nil, model), ""); cand != nil {
+			return cand, tgt
+		}
+	}
+	if best == nil {
+		return active, ""
+	}
+	if best.ID != active.ID {
+		f.setActive(ctx, best.ID)
+	}
+	return best, ""
+}
+
+// setLastUsed remembers the model family (and rule key) of the latest generation request.
+func (f *FailoverEngine) setLastUsed(cat ModelCategory, modelK string) {
+	f.exhMu.Lock()
+	f.lastCat, f.lastModelK = cat, modelK
+	f.exhMu.Unlock()
+}
+
+// lastUsed returns the latest generation family, defaulting to the configured primary model's family.
+func (f *FailoverEngine) lastUsed() (ModelCategory, string) {
+	f.exhMu.Lock()
+	cat, k := f.lastCat, f.lastModelK
+	f.exhMu.Unlock()
+	if cat == CategoryUnknown {
+		f.mu.RLock()
+		cat = f.primaryCat
+		f.mu.RUnlock()
+	}
+	return cat, k
+}
+
+// handleRoutedExhaustionLocked is the HandleExhaustion implementation when priority/rule routing is on.
+// handled=false means the model is not covered (legacy handling continues).
+func (f *FailoverEngine) handleRoutedExhaustionLocked(
+	ctx context.Context,
+	acc *domain.Account,
+	failedModel string,
+	kind ExhaustionKind,
+	events *[]*domain.ProxyEvent,
+) (FailoverAction, string, *domain.Account, error, bool) {
+	cat := CategorizeModel(failedModel)
+	if cat == CategoryUnknown {
+		return ActionNone, "", nil, nil, false
+	}
+	rule := f.ruleForLocked(failedModel)
+	primary := f.effectivePrimaryModel()
+
+	// Block the account for what just failed. Claude/GPT share one quota per account, so a Claude 429 blocks
+	// the family; Gemini quotas are per model, so Gemini failures only block that model.
+	modelK := f.routeKeyLocked(failedModel)
+	var markKey string
+	var markUntil time.Time
+	switch {
+	case kind == KindUnavailable:
+		hold := unavailableHold
+		if f.notFoundStorm(acc.ID, modelK) {
+			// Many accounts say "not found" at once: most likely a Google incident. Block only briefly, and
+			// shorten blocks already placed for this model so traffic resumes as soon as Google recovers.
+			hold = capacityHold
+			f.shortenModelBlocks(modelKey(modelK), time.Now().Add(capacityHold))
+		}
+		markKey, markUntil = modelKey(modelK), time.Now().Add(hold)
+	case kind == KindCapacity:
+		markKey, markUntil = modelKey(modelK), time.Now().Add(capacityHold)
+	case cat == CategoryClaudeGPT:
+		markKey, markUntil = catKey(cat), f.holdFor(ctx, acc.ID, cat)
+	default:
+		markKey, markUntil = modelKey(modelK), f.holdFor(ctx, acc.ID, cat)
+	}
+	f.mark(acc.ID, markKey, markUntil)
+	if f.markListener != nil {
+		f.markListener(acc.Email, markKey, markUntil)
+	}
+
+	accounts, err := f.listAccounts(ctx)
+	if err != nil {
+		return ActionRotateAccount, primary, nil, err, true
+	}
+
+	if rule != nil || cat == CategoryGemini {
+		// 1. Same model on the next preferred account.
+		if next := f.bestEligible(ctx, accounts, cat, acc.ID, "", modelK); next != nil {
+			f.setActive(ctx, next.ID)
+			*events = append(*events, &domain.ProxyEvent{
+				Type:      domain.EventTypeAccountSwitched,
+				AccountID: next.ID,
+				Message:   fmt.Sprintf("%s unavailable on %s; continuing on %s", failedModel, acc.Email, next.Email),
+				Details:   map[string]any{"from": acc.ID, "to": next.ID, "model": failedModel, "reason": kindName(kind)},
+				Timestamp: time.Now().UTC(),
+			})
+			return ActionRotateAccount, primary, next, nil, true
+		}
+		// 2. Nobody can serve the model any more: walk the rule's chain, then continue with any model from
+		//    continue_with that some account can serve.
+		if f.fallbackSecondaryEnabled {
+			if cand, tgt := f.firstServableTargetLocked(ctx, accounts, f.continuationTargets(rule, nil, failedModel, originalModelFrom(ctx)), ""); cand != nil {
+				*events = append(*events, &domain.ProxyEvent{
+					Type:      domain.EventTypeModelFallback,
+					AccountID: cand.ID,
+					Message:   fmt.Sprintf("%s unavailable on all accounts; falling back to %s on %s", failedModel, tgt, cand.Email),
+					Details: map[string]any{
+						"failed_model": failedModel, "target_model": tgt,
+						"served_by": cand.ID, "mode": "rule_pool_fallback", "reason": kindName(kind),
+					},
+					Timestamp: time.Now().UTC(),
+				})
+				return ActionFallbackSecondary, tgt, cand, nil, true
+			}
+		}
+		return ActionRotateAccount, primary, nil, domain.ErrNoAvailableAccount, true
+	}
+
+	// A Claude request failed (directly requested, or as the fallback target): try the next account that
+	// can serve this exact Claude model; otherwise the whole pool is out.
+	if next := f.bestEligible(ctx, accounts, cat, acc.ID, failedModel, ""); next != nil {
+		*events = append(*events, &domain.ProxyEvent{
+			Type:      domain.EventTypeModelFallback,
+			AccountID: next.ID,
+			Message:   fmt.Sprintf("%s exhausted on %s; continuing on %s", failedModel, acc.Email, next.Email),
+			Details:   map[string]any{"failed_model": failedModel, "target_model": failedModel, "served_by": next.ID, "mode": "claude_account_retry"},
+			Timestamp: time.Now().UTC(),
+		})
+		return ActionFallbackSecondary, failedModel, next, nil, true
+	}
+	// This Claude model is out everywhere. Continue down a fallback chain only when the request started as a
+	// rule-covered model (e.g. neon -> Opus -> hydrogen); a model the user picked directly is never swapped.
+	var chain []string
+	if r := f.ruleForLocked(originalModelFrom(ctx)); r != nil {
+		chain = chainAfter(r.targets, failedModel)
+	}
+	rest := f.continuationTargets(nil, chain, failedModel, originalModelFrom(ctx))
+	if len(rest) > 0 && f.fallbackSecondaryEnabled {
+		if cand, tgt := f.firstServableTargetLocked(ctx, accounts, rest, ""); cand != nil {
+			*events = append(*events, &domain.ProxyEvent{
+				Type:      domain.EventTypeModelFallback,
+				AccountID: cand.ID,
+				Message:   fmt.Sprintf("%s exhausted on all accounts; continuing with %s on %s", failedModel, tgt, cand.Email),
+				Details:   map[string]any{"failed_model": failedModel, "target_model": tgt, "served_by": cand.ID, "mode": "rule_chain"},
+				Timestamp: time.Now().UTC(),
+			})
+			return ActionFallbackSecondary, tgt, cand, nil, true
+		}
+	}
+	return ActionRotateAccount, primary, nil, domain.ErrNoAvailableAccount, true
+}
+
+// firstServableTarget returns the first model in targets that some account can serve, and that account.
+// It must be called WITHOUT f.mu held (use firstServableTargetLocked inside locked sections).
+func (f *FailoverEngine) firstServableTarget(ctx context.Context, accounts []*domain.Account, targets []string, excludeID string) (*domain.Account, string) {
+	f.mu.RLock()
+	keys := make([]string, len(targets))
+	for i, t := range targets {
+		keys[i] = f.routeKeyLocked(t)
+	}
+	f.mu.RUnlock()
+	return f.firstServableTargetWithKeys(ctx, accounts, targets, keys, excludeID)
+}
+
+// firstServableTargetLocked is firstServableTarget for callers that already hold f.mu.
+func (f *FailoverEngine) firstServableTargetLocked(ctx context.Context, accounts []*domain.Account, targets []string, excludeID string) (*domain.Account, string) {
+	keys := make([]string, len(targets))
+	for i, t := range targets {
+		keys[i] = f.routeKeyLocked(t)
+	}
+	return f.firstServableTargetWithKeys(ctx, accounts, targets, keys, excludeID)
+}
+
+func (f *FailoverEngine) firstServableTargetWithKeys(ctx context.Context, accounts []*domain.Account, targets, keys []string, excludeID string) (*domain.Account, string) {
+	for i, t := range targets {
+		cat := CategorizeModel(t)
+		strict, key := "", keys[i]
+		if cat == CategoryClaudeGPT {
+			if r := f.resolveModelID(t); r != t {
+				log.Printf("route: fallback target %s is not offered by any account; using %s", t, r)
+				t = r
+			}
+			strict, key = t, ""
+		}
+		if cand := f.bestEligible(ctx, accounts, cat, excludeID, strict, key); cand != nil {
+			return cand, t
+		}
+	}
+	return nil, ""
+}
+
+// chainAfter returns the targets that follow model in chain (nil when model is not in it).
+func chainAfter(chain []string, model string) []string {
+	m := strings.ToLower(NormalizeModelName(model))
+	for i, t := range chain {
+		if strings.EqualFold(t, m) {
+			return chain[i+1:]
+		}
+	}
+	return nil
+}
+
+type originalModelKey struct{}
+
+// WithOriginalModel records the model the client originally asked for, so fallback decisions made after
+// a rewrite (e.g. neon was rewritten to Opus) know where the request came from.
+func WithOriginalModel(ctx context.Context, model string) context.Context {
+	return context.WithValue(ctx, originalModelKey{}, model)
+}
+
+func originalModelFrom(ctx context.Context) string {
+	m, _ := ctx.Value(originalModelKey{}).(string)
+	return m
+}
+
+func kindName(k ExhaustionKind) string {
+	switch k {
+	case KindCapacity:
+		return "capacity_503"
+	case KindUnavailable:
+		return "not_found_404"
+	}
+	return "quota_429"
+}
+
+// routeKeyLocked is the per-model block key: the rule's family token (all thinking levels of a model share
+// one quota, e.g. "neon") or the normalized model ID for models without a rule.
+func (f *FailoverEngine) routeKeyLocked(model string) string {
+	if r := f.ruleForLocked(model); r != nil {
+		return r.matchLower
+	}
+	return strings.ToLower(NormalizeModelName(model))
+}
+
+// IsCapacityResponse reports a 503 "No capacity available for model X" upstream answer.
+func IsCapacityResponse(statusCode int, body []byte) bool {
+	return statusCode == 503 && strings.Contains(string(body), "No capacity available for model")
+}
+
+// WithMarkListener registers a callback invoked whenever this instance learns that an account cannot
+// serve a model family/model until a given time (used to share that knowledge with peer instances).
+func WithMarkListener(fn func(email, key string, until time.Time)) FailoverOption {
+	return func(f *FailoverEngine) { f.markListener = fn }
+}
+
+// SharedMark is an exhaustion fact exchanged with peer instances (accounts are identified by e-mail).
+type SharedMark struct {
+	Email string
+	Key   string
+	Until time.Time
+}
+
+// ExportMarks returns every currently active exhaustion mark.
+func (f *FailoverEngine) ExportMarks(ctx context.Context) []SharedMark {
+	accounts, err := f.listAccounts(ctx)
+	if err != nil {
+		return nil
+	}
+	emailByID := make(map[string]string, len(accounts))
+	for _, a := range accounts {
+		if a != nil {
+			emailByID[a.ID] = strings.ToLower(a.Email)
+		}
+	}
+	now := time.Now()
+	f.exhMu.Lock()
+	defer f.exhMu.Unlock()
+	var out []SharedMark
+	for id, m := range f.exhausted {
+		email, ok := emailByID[id]
+		if !ok {
+			continue
+		}
+		for k, until := range m {
+			if now.Before(until) {
+				out = append(out, SharedMark{Email: email, Key: k, Until: until})
+			}
+		}
+	}
+	return out
+}
+
+// ImportMarks applies marks learned by a peer. Unknown accounts and expired marks are ignored, marks are
+// only ever extended (never shortened), and a peer can block an account for at most holdMax from now.
+// Imported marks are not re-announced, so peers cannot ping-pong. Returns how many marks were applied.
+func (f *FailoverEngine) ImportMarks(ctx context.Context, marks []SharedMark) int {
+	if len(marks) == 0 {
+		return 0
+	}
+	accounts, err := f.listAccounts(ctx)
+	if err != nil {
+		return 0
+	}
+	idByEmail := make(map[string]string, len(accounts))
+	for _, a := range accounts {
+		if a != nil {
+			idByEmail[strings.ToLower(a.Email)] = a.ID
+		}
+	}
+	now := time.Now()
+	limit := now.Add(holdMax)
+	applied := 0
+	f.exhMu.Lock()
+	defer f.exhMu.Unlock()
+	if f.exhausted == nil {
+		f.exhausted = make(map[string]map[string]time.Time)
+	}
+	for _, m := range marks {
+		id, ok := idByEmail[strings.ToLower(strings.TrimSpace(m.Email))]
+		if !ok || !now.Before(m.Until) || !(strings.HasPrefix(m.Key, "cat:") || strings.HasPrefix(m.Key, "model:")) {
+			continue
+		}
+		until := m.Until
+		if until.After(limit) {
+			until = limit
+		}
+		cur := f.exhausted[id]
+		if cur == nil {
+			cur = make(map[string]time.Time)
+			f.exhausted[id] = cur
+		}
+		if existing, ok := cur[m.Key]; ok && !until.After(existing) {
+			continue
+		}
+		cur[m.Key] = until
+		applied++
+	}
+	return applied
+}
+
+// IsCatalogPath reports Cloud Code calls whose answer defines the client's model catalog and tier.
+// They must come from one stable account: if consecutive catalog refreshes came from accounts with
+// different model sets, the client could hold a model key that its newest catalog no longer contains
+// ("unknown model key MODEL_PLACEHOLDER_Mxxx").
+func IsCatalogPath(path string) bool {
+	return strings.Contains(path, ":fetchAvailableModels") || strings.Contains(path, ":loadCodeAssist")
+}
+
+// CatalogAccount returns the account catalog calls are served from: the highest-priority account that is
+// not disabled or in error. Quota exhaustion does not matter here (the catalog does not depend on quota),
+// which keeps the answer stable while traffic moves between accounts.
+func (f *FailoverEngine) CatalogAccount(ctx context.Context, active *domain.Account) *domain.Account {
+	if f == nil || active == nil || !f.routingEnabled() {
+		return active
+	}
+	accounts, err := f.listAccounts(ctx)
+	if err != nil {
+		return active
+	}
+	for _, a := range f.sortByPriority(accounts) {
+		if a.Status != domain.AccountStatusDisabled && a.Status != domain.AccountStatusError {
+			return a
+		}
+	}
+	return active
+}
+
+// WithContinueWith sets the last-resort model list: when a request's model (and its rule chain) cannot be
+// served by any account, the request continues with the first model of this list that some account can
+// serve, instead of failing with 429.
+func WithContinueWith(models []string) FailoverOption {
+	return func(f *FailoverEngine) {
+		var out []string
+		for _, m := range models {
+			if m = strings.TrimSpace(m); m != "" {
+				out = append(out, m)
+			}
+		}
+		f.continueWith = out
+	}
+}
+
+// continuationTargets builds the ordered fallback list: the rule's chain (or an explicit chain remainder),
+// then continue_with. Models that share a route key with any excluded model (the failed / original model)
+// are skipped so a request never "falls back" to the model that just failed. Duplicates are removed.
+// Safe to call with or without f.mu held (rules are only read via the rule passed in).
+func (f *FailoverEngine) continuationTargets(rule *fallbackRule, chain []string, exclude ...string) []string {
+	if rule != nil && chain == nil {
+		chain = rule.targets
+	}
+	skip := map[string]bool{}
+	for _, e := range exclude {
+		if e = strings.ToLower(NormalizeModelName(e)); e != "" {
+			skip[e] = true
+			skip[f.routeKeyNoLock(e)] = true
+		}
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, list := range [][]string{chain, f.continueWith} {
+		for _, m := range list {
+			lm := strings.ToLower(NormalizeModelName(m))
+			if lm == "" || seen[lm] || skip[lm] || skip[f.routeKeyNoLock(lm)] {
+				continue
+			}
+			seen[lm] = true
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// routeKeyNoLock mirrors routeKeyLocked using the lock-free paid-only/rule snapshot: the rule family token
+// when a rule matches, else the normalized model ID. Rules are set at construction time.
+func (f *FailoverEngine) routeKeyNoLock(model string) string {
+	lower := strings.ToLower(NormalizeModelName(model))
+	for _, r := range f.rulesSnapshot() {
+		if strings.Contains(lower, r) {
+			return r
+		}
+	}
+	return lower
+}
+
+// notFoundStorm records a 404 for (account, model) and reports whether enough distinct accounts answered
+// 404 for that model recently to call it an outage.
+func (f *FailoverEngine) notFoundStorm(accountID, modelK string) bool {
+	f.exhMu.Lock()
+	defer f.exhMu.Unlock()
+	if f.recent404 == nil {
+		f.recent404 = make(map[string]map[string]time.Time)
+	}
+	m := f.recent404[modelK]
+	if m == nil {
+		m = make(map[string]time.Time)
+		f.recent404[modelK] = m
+	}
+	now := time.Now()
+	m[accountID] = now
+	n := 0
+	for id, at := range m {
+		if now.Sub(at) > notFoundStormWindow {
+			delete(m, id)
+			continue
+		}
+		n++
+	}
+	return n >= notFoundStormAccounts
+}
+
+// shortenModelBlocks caps every account's block for key at until.
+func (f *FailoverEngine) shortenModelBlocks(key string, until time.Time) {
+	f.exhMu.Lock()
+	defer f.exhMu.Unlock()
+	for _, m := range f.exhausted {
+		if cur, ok := m[key]; ok && cur.After(until) {
+			m[key] = until
+		}
+	}
+}
+
+const accountsCacheTTL = time.Second
+
+// listAccounts returns the pool's accounts from a 1-second cache (every request needs the list; the
+// database has a single connection). Callers get private copies they may modify freely.
+func (f *FailoverEngine) listAccounts(ctx context.Context) ([]*domain.Account, error) {
+	f.acctMu.Lock()
+	cached, at := f.acctCache, f.acctCacheAt
+	f.acctMu.Unlock()
+	if cached == nil || time.Since(at) > accountsCacheTTL {
+		fresh, err := f.accountRepo.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		f.acctMu.Lock()
+		f.acctCache, f.acctCacheAt = fresh, time.Now()
+		f.acctMu.Unlock()
+		cached = fresh
+	}
+	out := make([]*domain.Account, 0, len(cached))
+	for _, a := range cached {
+		if a != nil {
+			cp := *a
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
+}
+
+// invalidateAccounts drops the cached list after this engine changed account state.
+func (f *FailoverEngine) invalidateAccounts() {
+	f.acctMu.Lock()
+	f.acctCache = nil
+	f.acctMu.Unlock()
+}
+
+// setActive switches the sticky active account and refreshes the cached list.
+func (f *FailoverEngine) setActive(ctx context.Context, id string) {
+	_ = f.accountRepo.SetActive(ctx, id)
+	f.invalidateAccounts()
+}

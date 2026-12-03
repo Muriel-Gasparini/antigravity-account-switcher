@@ -903,3 +903,33 @@ func TestServer_ModelsAPI(t *testing.T) {
 		t.Errorf("expected 405 Method Not Allowed for POST /api/models, got %d", respPost.StatusCode)
 	}
 }
+
+func TestServer_ConfigSavePreservesEditsMadeAfterStart(t *testing.T) {
+	_, accRepo, quotaRepo, _, metricsSvc, broadcaster, eventRepo := setupTestWeb(t)
+	started := &config.Config{Port: 8080, ModelPrimary: "gemini-2.5-pro", ModelSecondary: "gemini-2.5-flash"}
+	server, err := NewServer(accRepo, quotaRepo, metricsSvc, broadcaster, eventRepo, nil, WithConfig(started))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Someone edits config.json while the pool runs.
+	edited := *started
+	edited.FallbackRules = []config.FallbackRule{{Match: "neon", Target: "claude-opus-5-5-medium"}}
+	edited.AccountPriority = []string{"a@x"}
+	if err := config.Save(&edited); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+	resp, err := http.Post(ts.URL+"/api/config", "application/json", strings.NewReader(`{"model_secondary":"gemini-3-flash"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/config: %v %v", err, resp)
+	}
+	resp.Body.Close()
+	disk, err := config.LoadDiskConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disk.ModelSecondary != "gemini-3-flash" || len(disk.FallbackRules) != 1 || len(disk.AccountPriority) != 1 {
+		t.Fatalf("dashboard save must merge into the on-disk config, got %+v", disk)
+	}
+}

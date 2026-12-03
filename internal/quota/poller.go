@@ -344,6 +344,34 @@ func (p *Poller) pollAccount(ctx context.Context, acc *domain.Account, now time.
 		}
 	}
 
+	// 3b. Auth self-healing: an account flagged as error (invalid_grant / 401) that just
+	// completed a successful token refresh and authenticated quota fetch is demonstrably
+	// healthy again. Without this, a single transient auth failure would leave the account
+	// permanently excluded from the pool.
+	if acc.Status == domain.AccountStatusError && len(buckets) > 0 {
+		recovered := domain.AccountStatusActive
+		if !p.isAccountQuotaRestored(buckets, now) {
+			recovered = domain.AccountStatusExhausted
+		}
+		if err := p.accountRepo.UpdateStatus(ctx, acc.ID, recovered); err != nil {
+			return fmt.Errorf("failed to recover account from error status: %w", err)
+		}
+		acc.Status = recovered
+
+		p.emitEvent(&domain.ProxyEvent{
+			Type:      domain.EventTypeQuotaRestored,
+			AccountID: acc.ID,
+			Message:   fmt.Sprintf("Account %s recovered from error status after successful authenticated quota poll", acc.Email),
+			Details: map[string]any{
+				"account_id": acc.ID,
+				"email":      acc.Email,
+				"reason":     "auth_recovered",
+				"status":     string(recovered),
+			},
+			Timestamp: now,
+		})
+	}
+
 	// 4. Prong 2: Auto-restore check from fresh quota buckets
 	if acc.Status == domain.AccountStatusExhausted && len(buckets) > 0 {
 		if p.isAccountQuotaRestored(buckets, now) {

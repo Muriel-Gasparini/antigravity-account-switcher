@@ -54,6 +54,24 @@ type Config struct {
 	EventBroadcaster  domain.EventBroadcaster
 	EventRepo         domain.EventRepository
 	FailoverEngine    *FailoverEngine
+	// OnModelSwap is called when a request succeeded on a different model than the client asked for.
+	OnModelSwap func(requested, served string)
+	// FailoverBudget caps how long one request may keep failing over before the last upstream error is
+	// returned (each failed attempt can take seconds; endless chains make clients look "stuck").
+	FailoverBudget time.Duration
+}
+
+// DefaultFailoverBudget is the default per-request failover time budget.
+const DefaultFailoverBudget = 2 * time.Minute
+
+// WithFailoverBudget overrides the per-request failover time budget (<= 0 disables it).
+func WithFailoverBudget(d time.Duration) Option {
+	return func(c *Config) { c.FailoverBudget = d }
+}
+
+// WithModelSwapHook registers a callback for requests served by a different model than requested.
+func WithModelSwapHook(fn func(requested, served string)) Option {
+	return func(c *Config) { c.OnModelSwap = fn }
 }
 
 // Option configures ProxyHandler behavior.
@@ -189,6 +207,7 @@ func NewProxyHandler(accountRepo domain.AccountRepository, opts ...Option) (*Pro
 		MaxRetries:        DefaultMaxRetries,
 		MaxBodyBytes:      DefaultMaxBodyBytes,
 		TokenExpiryMargin: DefaultTokenMargin,
+		FailoverBudget:    DefaultFailoverBudget,
 	}
 
 	for _, opt := range opts {
@@ -481,6 +500,17 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rec := &statusRecorder{ResponseWriter: w}
+	w = rec
+	trace := &requestTrace{start: time.Now(), path: r.URL.Path}
+	defer func() {
+		trace.log(rec.status)
+		if h.cfg.OnModelSwap != nil && rec.status == http.StatusOK && trace.requested != "" && trace.model != "" &&
+			NormalizeModelName(trace.requested) != NormalizeModelName(trace.model) {
+			h.cfg.OnModelSwap(trace.requested, trace.model)
+		}
+	}()
+
 	// Reconcile fallback configuration with environment variables if set
 	h.syncFallbackConfigFromEnv()
 
@@ -506,6 +536,9 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isExplicitForwardToOther := r.URL.Host != "" && !strings.Contains(r.URL.Host, "cloudcode")
 
 	isCloudCode := !isExplicitForwardToOther
+	if isExplicitForwardToOther {
+		trace.host = r.URL.Host
+	}
 
 	var currentAcc *domain.Account
 	isPassThrough := false
@@ -556,6 +589,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.failoverEngine.mu.RUnlock()
 
 		if primary != "" && origModel != "" &&
+			h.failoverEngine.shouldForcePrimary(origModel) &&
 			NormalizeModelName(origModel) != NormalizeModelName(primary) &&
 			(secondary == "" || NormalizeModelName(origModel) != NormalizeModelName(secondary)) {
 			buffered = h.rewriteRequestModel(r, buffered, primary)
@@ -567,8 +601,27 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Priority / rule routing: pick the preferred account that can serve this model (returning to
+	// higher-priority accounts as soon as they have capacity) and apply an already-active fallback rule.
+	// Model-less calls (model list, tier lookup) are routed to the preferred account as well, so the IDE
+	// sees the best tier available.
+	if isCloudCode && !isPassThrough && currentAcc != nil && h.failoverEngine != nil {
+		if origModel == "" && IsCatalogPath(r.URL.Path) {
+			currentAcc = h.failoverEngine.CatalogAccount(ctx, currentAcc)
+		} else if routeAcc, tgt := h.failoverEngine.PickAccount(ctx, currentAcc, origModel); routeAcc != nil {
+			currentAcc = routeAcc
+			if tgt != "" && origModel != "" {
+				buffered = h.rewriteRequestModel(r, buffered, tgt)
+				currentModel = tgt
+				currentPath = r.URL.Path
+				currentQuery = r.URL.RawQuery
+				currentBody = buffered.Bytes()
+			}
+		}
+	}
+
 	// Predictive fallback check before initial upstream dispatch
-	if isCloudCode && !isPassThrough && currentAcc != nil && origModel != "" {
+	if isCloudCode && !isPassThrough && currentAcc != nil && origModel != "" && currentModel == origModel {
 		newBuffered, targetModel, rewritten := h.applyPredictiveFallback(ctx, currentAcc, r, buffered)
 		if rewritten {
 			buffered = newBuffered
@@ -610,10 +663,13 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		maxAttempts = 0 // Pass-through doesn't rotate accounts
 	}
 
+	trace.requested = origModel
+	ctx = WithOriginalModel(ctx, origModel)
 	for attempt := 0; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
 			return
 		}
+		trace.at(currentAcc, currentModel, attempt)
 
 		// Proactively refresh access token if expired or near expiration window
 		if !isPassThrough && currentAcc != nil && currentAcc.IsTokenExpired(h.cfg.TokenExpiryMargin) && h.tokenRefresher != nil && currentAcc.RefreshToken != "" {
@@ -717,8 +773,28 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !isPassThrough && currentAcc != nil {
 			var bodyBytes []byte
 			isExhausted := false
+			exhaustKind := KindQuota
 
-			if resp.StatusCode == http.StatusTooManyRequests {
+			if resp.StatusCode == http.StatusServiceUnavailable && h.failoverEngine != nil && h.failoverEngine.routingEnabled() {
+				// 503 "No capacity available for model X": the model is unavailable to this account right now.
+				bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+				if IsCapacityResponse(resp.StatusCode, bodyBytes) {
+					isExhausted = true
+					exhaustKind = KindCapacity
+				} else {
+					defer resp.Body.Close()
+					copyResponseHeaders(w.Header(), resp.Header)
+					w.WriteHeader(resp.StatusCode)
+					if len(bodyBytes) > 0 {
+						_, _ = w.Write(bodyBytes)
+					}
+					_, _ = io.Copy(w, resp.Body)
+					if flusher, ok := w.(http.Flusher); ok {
+						flusher.Flush()
+					}
+					return
+				}
+			} else if resp.StatusCode == http.StatusTooManyRequests {
 				bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 				isExhausted = true
 			} else if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound {
@@ -751,6 +827,11 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				// If thought signature error persists or cross-model error occurred, trigger failover/rotation
 				if isThoughtSigErr || currentModel != origModel {
 					isExhausted = true
+				} else if resp.StatusCode == http.StatusNotFound && currentModel != "" && h.failoverEngine != nil &&
+					h.failoverEngine.routingEnabled() && bytes.Contains(bodyBytes, []byte("NOT_FOUND")) {
+					// The account is not entitled to this model: try the next account instead of failing.
+					isExhausted = true
+					exhaustKind = KindUnavailable
 				}
 			} else if resp.StatusCode == http.StatusForbidden {
 				bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -795,8 +876,14 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					_ = resp.Body.Close()
 				}
 
+				if h.failoverEngine != nil && h.cfg.FailoverBudget > 0 && time.Since(trace.start) > h.cfg.FailoverBudget {
+					// Out of time: still record what failed (so the next request avoids it), then answer now.
+					_, _, _, _ = h.failoverEngine.HandleExhaustionKind(ctx, currentAcc, currentModel, exhaustKind)
+					forwardTerminal()
+					return
+				}
 				if h.failoverEngine != nil {
-					action, targetModel, nextAcc, failoverErr := h.failoverEngine.HandleExhaustion(ctx, currentAcc, currentModel)
+					action, targetModel, nextAcc, failoverErr := h.failoverEngine.HandleExhaustionKind(ctx, currentAcc, currentModel, exhaustKind)
 					if failoverErr != nil || nextAcc == nil {
 						// Entire account pool is exhausted! Forward upstream 429 response verbatim
 						forwardTerminal()
@@ -873,6 +960,29 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
+		}
+
+		// Quota-bearing answers (model list limits, quota summary) are rewritten to describe the whole
+		// pool, so the client does not refuse to send just because one account is out of quota.
+		if resp.StatusCode == http.StatusOK && h.failoverEngine != nil && !isPassThrough &&
+			IsQuotaViewPath(currentPath) && h.failoverEngine.routingEnabled() {
+			raw, decoded, ok := readQuotaViewBody(resp)
+			copyResponseHeaders(w.Header(), resp.Header)
+			if !ok {
+				// Not rewritable (unknown encoding / oversized): pass through untouched.
+				w.WriteHeader(resp.StatusCode)
+				_, _ = w.Write(raw)
+				_, _ = io.Copy(w, resp.Body)
+				_ = resp.Body.Close()
+				return
+			}
+			_ = resp.Body.Close()
+			out := h.failoverEngine.PoolQuotaView(ctx, currentPath, decoded)
+			w.Header().Del("Content-Encoding")
+			w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(out)
+			return
 		}
 
 		// Non-exhausted upstream response (e.g. 200 OK, 400, 500)
