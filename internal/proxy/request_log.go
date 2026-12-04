@@ -4,6 +4,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/domain"
@@ -47,6 +48,27 @@ type requestTrace struct {
 	model     string
 	account   string
 	attempts  int
+	retries   []string // why each earlier attempt was retried, e.g. "429@a@x", "token-refresh"
+}
+
+// retry records why the current attempt did not produce the answer, so slow multi-attempt
+// requests can be explained from the log alone.
+func (t *requestTrace) retry(reason string) {
+	if len(t.retries) < 8 {
+		t.retries = append(t.retries, reason)
+	}
+}
+
+// String names the failure kind for logs.
+func (k ExhaustionKind) String() string {
+	switch k {
+	case KindCapacity:
+		return "capacity"
+	case KindUnavailable:
+		return "unavailable"
+	default:
+		return "quota"
+	}
 }
 
 func (t *requestTrace) at(acc *domain.Account, model string, attempt int) {
@@ -74,6 +96,10 @@ func (t *requestTrace) log(status int) {
 	if t.host != "" {
 		target = t.host + t.path + " (pass-through)"
 	}
-	log.Printf("proxy %s model=%s account=%s status=%d attempts=%d dur=%s",
-		target, model, t.account, status, t.attempts, time.Since(t.start).Round(time.Millisecond))
+	retried := ""
+	if len(t.retries) > 0 {
+		retried = " upstream_errors=" + strings.Join(t.retries, ",")
+	}
+	log.Printf("proxy %s model=%s account=%s status=%d attempts=%d dur=%s%s",
+		target, model, t.account, status, t.attempts, time.Since(t.start).Round(time.Millisecond), retried)
 }

@@ -154,6 +154,12 @@ func NewServer(
 
 // ServeHTTP routes incoming requests to API, Proxy, or Static UI assets.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 0. Forward HTTP proxy requests (absolute-form URI or CONNECT tunnel) must bypass local API/static handlers
+	if s.proxyHandler != nil && (r.URL.Host != "" || r.Method == http.MethodConnect) {
+		s.proxyHandler.ServeHTTP(w, r)
+		return
+	}
+
 	path := r.URL.Path
 
 	// 1. API Endpoints
@@ -201,6 +207,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) isProxyRequest(r *http.Request) bool {
+	if r.URL.Host != "" {
+		return true
+	}
+
 	// Google Cloud Code PA hosts
 	if strings.Contains(r.Host, "googleapis.com") {
 		return true

@@ -2,8 +2,10 @@ package peersync
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -145,4 +147,48 @@ func TestRequiresStrongToken(t *testing.T) {
 	if _, err := New(Config{Token: "short"}, newMem()); err == nil {
 		t.Fatal("short token must be rejected")
 	}
+}
+
+func TestUnreachablePeerIsLoggedOnceThenOnRecovery(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	addr := freeAddr(t) // nothing listens here yet
+	s, err := New(Config{
+		Token: "0123456789abcdef-token",
+		Peers: []string{"http://" + addr},
+		Logf: func(f string, a ...any) {
+			mu.Lock()
+			lines = append(lines, fmt.Sprintf(f, a...))
+			mu.Unlock()
+		},
+	}, newMem())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		s.PullOnce(ctx)
+	}
+	mu.Lock()
+	if len(lines) != 1 {
+		t.Fatalf("expected one log line for repeated failures, got %d: %v", len(lines), lines)
+	}
+	mu.Unlock()
+
+	peer, err := New(Config{Token: "0123456789abcdef-token", Listen: addr}, newMem())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := peer.Start(pctx); err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Stop(ctx)
+	waitFor(t, func() bool {
+		s.PullOnce(ctx)
+		mu.Lock()
+		defer mu.Unlock()
+		return len(lines) == 2 && strings.Contains(lines[1], "working again after")
+	})
 }

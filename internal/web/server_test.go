@@ -933,3 +933,70 @@ func TestServer_ConfigSavePreservesEditsMadeAfterStart(t *testing.T) {
 		t.Fatalf("dashboard save must merge into the on-disk config, got %+v", disk)
 	}
 }
+
+func TestServer_ConfigFallbackRulesAndPeerSyncRedaction(t *testing.T) {
+	_, accRepo, quotaRepo, _, metricsSvc, broadcaster, eventRepo := setupTestWeb(t)
+	cfg := &config.Config{
+		Port:           1831,
+		ModelPrimary:   "gemini-pro-orchestrator-neon",
+		ModelSecondary: "claude-sonnet-5-5-high",
+		FallbackRules: []config.FallbackRule{
+			{Match: "hydrogen", Target: "claude-sonnet-5-5-medium"},
+		},
+		AccountPriority: []string{"primary@example.com"},
+		ContinueWith:    []string{"gemini-4-hydrogen-high"},
+		PeerSync: &config.PeerSyncConfig{
+			Listen:       "192.0.2.10:1839",
+			Token:        "super-secret-peer-token-value",
+			Peers:        []string{"http://192.0.2.20:1839"},
+			PullInterval: "15s",
+		},
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(accRepo, quotaRepo, metricsSvc, broadcaster, eventRepo, nil, WithConfig(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(body), "super-secret-peer-token-value") {
+		t.Fatalf("GET /api/config leaked peer_sync.token")
+	}
+	var got ConfigResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.FallbackRules) != 1 || got.FallbackRules[0].Match != "hydrogen" || got.PeerSync == nil || got.PeerSync.Listen != "192.0.2.10:1839" {
+		t.Fatalf("unexpected extended config response: %+v", got)
+	}
+}
+
+func TestServer_ForwardProxyURLHostRouting(t *testing.T) {
+	_, accRepo, quotaRepo, _, metricsSvc, broadcaster, eventRepo := setupTestWeb(t)
+	proxyCalled := false
+	proxyStub := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyCalled = true
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("proxied:" + r.URL.Host + r.URL.Path))
+	})
+	server, err := NewServer(accRepo, quotaRepo, metricsSvc, broadcaster, eventRepo, nil, WithProxyHandler(proxyStub))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://192.0.2.20:6769/api/status", nil)
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if !proxyCalled || rec.Code != http.StatusAccepted {
+		t.Fatalf("expected forward proxy GET with URL.Host to route to proxyHandler, called=%t code=%d", proxyCalled, rec.Code)
+	}
+}

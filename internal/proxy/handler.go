@@ -765,6 +765,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = h.accountRepo.UpdateToken(ctx, currentAcc.ID, newAccess, newExpiry)
 				currentAcc.AccessToken = newAccess
 				currentAcc.TokenExpiry = newExpiry
+				trace.retry("401-token-refresh")
 				continue // Retry upstream request with renewed token
 			}
 		}
@@ -820,6 +821,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 								Timestamp: time.Now().UTC(),
 							})
 						}
+						trace.retry(fmt.Sprintf("%d-thought-signature", resp.StatusCode))
 						continue // Retry upstream with sanitized payload
 					}
 				}
@@ -854,6 +856,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if isExhausted {
+				trace.retry(fmt.Sprintf("%d-%s", resp.StatusCode, exhaustKind))
 				lastRespStatusCode = resp.StatusCode
 				lastRespHeader = resp.Header.Clone()
 				lastErrBody = bodyBytes

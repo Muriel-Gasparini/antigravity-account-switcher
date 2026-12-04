@@ -52,6 +52,59 @@ type Syncer struct {
 	srv    *http.Server
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+
+	failMu sync.Mutex
+	fails  map[string]*peerFailure // key: op+" "+peer
+}
+
+// peerFailure tracks a run of consecutive failures so an unreachable peer is logged once, then
+// periodically, instead of on every pull tick.
+type peerFailure struct {
+	count     int
+	lastLogAt time.Time
+}
+
+// failureLogEvery is how often a peer that keeps failing is reported again.
+const failureLogEvery = 10 * time.Minute
+
+func (s *Syncer) noteFailure(op, peer string, err error) {
+	key := op + " " + peer
+	s.failMu.Lock()
+	if s.fails == nil {
+		s.fails = make(map[string]*peerFailure)
+	}
+	f := s.fails[key]
+	if f == nil {
+		f = &peerFailure{}
+		s.fails[key] = f
+	}
+	f.count++
+	now := time.Now()
+	logIt := f.count == 1 || now.Sub(f.lastLogAt) >= failureLogEvery
+	if logIt {
+		f.lastLogAt = now
+	}
+	count := f.count
+	s.failMu.Unlock()
+	if !logIt {
+		return
+	}
+	if count == 1 {
+		s.cfg.Logf("peersync: %s %s failed: %v", op, peer, err)
+	} else {
+		s.cfg.Logf("peersync: %s %s still failing (%d times): %v", op, peer, count, err)
+	}
+}
+
+func (s *Syncer) noteSuccess(op, peer string) {
+	key := op + " " + peer
+	s.failMu.Lock()
+	f := s.fails[key]
+	delete(s.fails, key)
+	s.failMu.Unlock()
+	if f != nil {
+		s.cfg.Logf("peersync: %s %s working again after %d failures", op, peer, f.count)
+	}
 }
 
 const maxBody = 1 << 20
@@ -242,14 +295,17 @@ func (s *Syncer) PullOnce(ctx context.Context) int {
 		req.Header.Set("Authorization", "Bearer "+s.cfg.Token)
 		resp, err := s.client.Do(req)
 		if err != nil {
-			s.cfg.Logf("peersync: pull from %s failed: %v", p, err)
+			if ctx.Err() == nil {
+				s.noteFailure("pull from", p, err)
+			}
 			continue
 		}
 		var marks []Mark
 		if resp.StatusCode == http.StatusOK {
 			_ = json.NewDecoder(io.LimitReader(resp.Body, maxBody)).Decode(&marks)
+			s.noteSuccess("pull from", p)
 		} else {
-			s.cfg.Logf("peersync: pull from %s: status %d", p, resp.StatusCode)
+			s.noteFailure("pull from", p, fmt.Errorf("status %d", resp.StatusCode))
 		}
 		resp.Body.Close()
 		total += s.store.ImportMarks(ctx, marks)
