@@ -150,13 +150,16 @@ func (a *AIStudio) candidates(base string) []int {
 // AIStudioAccountID is the account id AI Studio usage is recorded under in token metrics.
 const AIStudioAccountID = "aistudio"
 
-// SSERelay writes an SSE stream (already in Cloud Code shape) to w; nil copies it as is.
-type SSERelay func(w http.ResponseWriter, stream io.Reader)
+// AIStudioRelay carries an answer (already in Cloud Code shape) to the client. Stream writes an SSE stream to w;
+// Unary is told about a complete non-streamed answer after it was written. Nil fields fall back to a plain copy.
+type AIStudioRelay struct {
+	Stream func(w http.ResponseWriter, stream io.Reader)
+	Unary  func(body []byte)
+}
 
 // Serve sends the request to AI Studio, trying every usable key. served is true once a 2xx answer was written to
 // w; keyName names the key that served it. A non-quota client error (bad request) stops the attempt with err.
-// relay, when set, carries streamed answers to w (the proxy uses it to record token usage).
-func (a *AIStudio) Serve(ctx context.Context, w http.ResponseWriter, path string, body []byte, model string, relay SSERelay) (served bool, keyName string, err error) {
+func (a *AIStudio) Serve(ctx context.Context, w http.ResponseWriter, path string, body []byte, model string, relay AIStudioRelay) (served bool, keyName string, err error) {
 	base, level, ok := a.aiStudioModel(model)
 	if !ok {
 		return false, "", nil
@@ -190,8 +193,19 @@ func (a *AIStudio) Serve(ctx context.Context, w http.ResponseWriter, path string
 			continue
 		}
 		if resp.StatusCode/100 == 2 {
-			writeAIStudioResponse(w, resp, stream, relay)
-			_ = resp.Body.Close()
+			if !stream {
+				// Read the whole answer before replying: a cut-off body must not reach the client as a 200.
+				b, rdErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if rdErr != nil || !json.Valid(b) {
+					log.Printf("aistudio %s key=%s incomplete answer: %v", base, key.Name, rdErr)
+					continue
+				}
+				writeAIStudioUnary(w, b, relay)
+			} else {
+				writeAIStudioStream(w, resp, relay)
+				_ = resp.Body.Close()
+			}
 			log.Printf("aistudio %s served by key=%s dur=%s", base, key.Name, time.Since(start).Round(time.Millisecond))
 			return true, key.Name, nil
 		}
@@ -203,6 +217,11 @@ func (a *AIStudio) Serve(ctx context.Context, w http.ResponseWriter, path string
 		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusForbidden:
 			a.block(i, "*", 6*time.Hour)
 			log.Printf("aistudio key=%s unusable (%d): %s", key.Name, resp.StatusCode, upstreamErrorMessage(errBody))
+		case resp.StatusCode == http.StatusBadRequest && aiStudioKeyInvalid(errBody):
+			// Google answers an invalid key with 400 INVALID_ARGUMENT / API_KEY_INVALID: the key is at fault,
+			// not the request, so park it and try the next one.
+			a.block(i, "*", 6*time.Hour)
+			log.Printf("aistudio key=%s invalid: %s", key.Name, upstreamErrorMessage(errBody))
 		case resp.StatusCode >= 500:
 			log.Printf("aistudio %s key=%s %d: %s", base, key.Name, resp.StatusCode, upstreamErrorMessage(errBody))
 		default:
@@ -311,22 +330,47 @@ func buildAIStudioRequest(body []byte, base, level string) ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// writeAIStudioResponse relays an AI Studio answer in Cloud Code shape: every payload is wrapped as
-// {"response": ...}, the envelope v1internal uses.
-func writeAIStudioResponse(w http.ResponseWriter, resp *http.Response, stream bool, relay SSERelay) {
-	if !stream {
-		b, _ := io.ReadAll(resp.Body)
-		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(wrapResponseJSON(b))
-		return
+// aiStudioKeyInvalid reports whether a 400 body says the API key itself is bad.
+func aiStudioKeyInvalid(body []byte) bool {
+	var e struct {
+		Error struct {
+			Message string `json:"message"`
+			Details []struct {
+				Reason string `json:"reason"`
+			} `json:"details"`
+		} `json:"error"`
 	}
+	if json.Unmarshal(body, &e) != nil {
+		return false
+	}
+	for _, d := range e.Error.Details {
+		if d.Reason == "API_KEY_INVALID" {
+			return true
+		}
+	}
+	return strings.Contains(e.Error.Message, "API key not valid")
+}
+
+// writeAIStudioUnary writes a complete non-streamed answer in Cloud Code shape ({"response": ...}).
+func writeAIStudioUnary(w http.ResponseWriter, body []byte, relay AIStudioRelay) {
+	wrapped := wrapResponseJSON(body)
+	w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(wrapped)
+	if relay.Unary != nil {
+		relay.Unary(wrapped)
+	}
+}
+
+// writeAIStudioStream relays a streamed answer in Cloud Code shape: every SSE payload is wrapped as
+// {"response": ...}, the envelope v1internal uses.
+func writeAIStudioStream(w http.ResponseWriter, resp *http.Response, relay AIStudioRelay) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.WriteHeader(http.StatusOK)
 	pr, pw := io.Pipe()
 	go func() { _ = pw.CloseWithError(wrapSSE(pw, resp.Body)) }()
-	if relay != nil {
-		relay(w, pr)
+	if relay.Stream != nil {
+		relay.Stream(w, pr)
 	} else {
 		_, _ = io.Copy(flushWriter{w}, pr)
 	}

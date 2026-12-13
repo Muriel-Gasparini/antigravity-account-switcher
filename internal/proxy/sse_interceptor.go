@@ -94,50 +94,7 @@ func StreamAndInterceptSSE(
 	// Resilience: In defer, if capturedUsage != nil, persist asynchronously
 	// with a detached context so mid-stream disconnects never drop token metrics.
 	defer func() {
-		if capturedUsage != nil && metricsRepo != nil {
-			totTokens := capturedUsage.TotalTokenCount
-			if totTokens == 0 {
-				totTokens = capturedUsage.PromptTokenCount + capturedUsage.CandidatesTokenCount
-			}
-			metric := &domain.TokenMetric{
-				AccountID:           accountID,
-				RequestPath:         requestPath,
-				PromptTokens:        capturedUsage.PromptTokenCount,
-				CandidatesTokens:    capturedUsage.CandidatesTokenCount,
-				TotalTokens:         totTokens,
-				CachedContentTokens: capturedUsage.CachedContentTokenCount,
-				ThoughtsTokens:      capturedUsage.ThoughtsTokenCount,
-				Timestamp:           time.Now().UTC(),
-			}
-
-			go func(m *domain.TokenMetric, u *RawUsageMetadata, mVer string) {
-				detachedCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = metricsRepo.Record(detachedCtx, m)
-
-				if eventBroadcaster != nil {
-					details := map[string]any{
-						"account_id":            accountID,
-						"request_path":          requestPath,
-						"prompt_tokens":         u.PromptTokenCount,
-						"candidates_tokens":     u.CandidatesTokenCount,
-						"total_tokens":          m.TotalTokens,
-						"cached_content_tokens": u.CachedContentTokenCount,
-						"thoughts_tokens":       u.ThoughtsTokenCount,
-					}
-					if mVer != "" {
-						details["model_version"] = mVer
-					}
-					eventBroadcaster.Broadcast(&domain.ProxyEvent{
-						Type:      domain.EventTypeTokensCaptured,
-						AccountID: accountID,
-						Message:   formatUsageMessage(u, mVer),
-						Details:   details,
-						Timestamp: time.Now().UTC(),
-					})
-				}
-			}(metric, capturedUsage, capturedModelVersion)
-		}
+		RecordUsage(accountID, requestPath, capturedUsage, capturedModelVersion, metricsRepo, eventBroadcaster)
 	}()
 
 	for {
@@ -241,4 +198,53 @@ func formatUsageMessage(u *RawUsageMetadata, modelVersion ...string) string {
 		return "tokens: 0"
 	}
 	return strings.Join(parts, ", ")
+}
+
+// RecordUsage persists one answer's token usage (asynchronously, with a detached context so a client that already
+// left does not drop it) and broadcasts it. A nil usage records nothing.
+func RecordUsage(accountID, requestPath string, usage *RawUsageMetadata, modelVersion string, metricsRepo domain.MetricsRepository, eventBroadcaster domain.EventBroadcaster) {
+	if usage != nil && metricsRepo != nil {
+		totTokens := usage.TotalTokenCount
+		if totTokens == 0 {
+			totTokens = usage.PromptTokenCount + usage.CandidatesTokenCount
+		}
+		metric := &domain.TokenMetric{
+			AccountID:           accountID,
+			RequestPath:         requestPath,
+			PromptTokens:        usage.PromptTokenCount,
+			CandidatesTokens:    usage.CandidatesTokenCount,
+			TotalTokens:         totTokens,
+			CachedContentTokens: usage.CachedContentTokenCount,
+			ThoughtsTokens:      usage.ThoughtsTokenCount,
+			Timestamp:           time.Now().UTC(),
+		}
+
+		go func(m *domain.TokenMetric, u *RawUsageMetadata, mVer string) {
+			detachedCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = metricsRepo.Record(detachedCtx, m)
+
+			if eventBroadcaster != nil {
+				details := map[string]any{
+					"account_id":            accountID,
+					"request_path":          requestPath,
+					"prompt_tokens":         u.PromptTokenCount,
+					"candidates_tokens":     u.CandidatesTokenCount,
+					"total_tokens":          m.TotalTokens,
+					"cached_content_tokens": u.CachedContentTokenCount,
+					"thoughts_tokens":       u.ThoughtsTokenCount,
+				}
+				if mVer != "" {
+					details["model_version"] = mVer
+				}
+				eventBroadcaster.Broadcast(&domain.ProxyEvent{
+					Type:      domain.EventTypeTokensCaptured,
+					AccountID: accountID,
+					Message:   formatUsageMessage(u, mVer),
+					Details:   details,
+					Timestamp: time.Now().UTC(),
+				})
+			}
+		}(metric, usage, modelVersion)
+	}
 }

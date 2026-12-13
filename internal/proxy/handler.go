@@ -1114,8 +1114,14 @@ func (h *ProxyHandler) tryAIStudio(ctx context.Context, w http.ResponseWriter, p
 			continue
 		}
 		tried[key] = true
-		served, keyName, err := h.cfg.AIStudio.Serve(ctx, w, path, body, m, func(w http.ResponseWriter, stream io.Reader) {
-			_ = StreamAndInterceptSSE(ctx, w, stream, AIStudioAccountID, path, h.metricsRepo, h.eventBroadcaster)
+		served, keyName, err := h.cfg.AIStudio.Serve(ctx, w, path, body, m, AIStudioRelay{
+			Stream: func(w http.ResponseWriter, stream io.Reader) {
+				_ = StreamAndInterceptSSE(ctx, w, stream, AIStudioAccountID, path, h.metricsRepo, h.eventBroadcaster)
+			},
+			Unary: func(wrapped []byte) {
+				usage, version := parseSSEData(wrapped)
+				RecordUsage(AIStudioAccountID, path, usage, version, h.metricsRepo, h.eventBroadcaster)
+			},
 		})
 		if served {
 			trace.account = "aistudio:" + keyName

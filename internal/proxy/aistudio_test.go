@@ -265,3 +265,60 @@ func TestE2E_AIStudioUsageIsRecorded(t *testing.T) {
 		t.Fatalf("recorded %+v", metrics.recs)
 	}
 }
+
+func TestE2E_AIStudioInvalidKeyIsSkipped(t *testing.T) {
+	ais := newFakeAIStudio(t, func(model, key string) (int, string) {
+		if key == "bad" {
+			return 400, `{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}}`
+		}
+		return 200, ""
+	})
+	studio := NewAIStudio([]AIStudioKey{{Name: "bad", Key: "bad"}, {Name: "good", Key: "good"}}, nil, ais.URL, nil)
+	studio.next = 0 // start on the invalid key
+	env := newRoutedEnvWith(t, func(token, path string) (int, string) {
+		if strings.Contains(path, "carbon") {
+			return 429, quotaBody
+		}
+		return 200, ""
+	}, standardAccounts(), []Option{WithAIStudio(studio)}, WithFallbackRules(userChainRules), WithContinueWith(nil), WithForcePrimary(false))
+
+	if code, body := genBody(t, env.server.URL, "gemini-4-carbon-high"); code != 200 || !strings.Contains(body, "from gemini-4-carbon") {
+		t.Fatalf("an invalid key must not stop AI Studio; got %d %s (keys %v)", code, body, ais.keys)
+	}
+	if !studio.isBlocked(0, "gemini-4-carbon", time.Now()) {
+		t.Fatalf("invalid key was not parked")
+	}
+}
+
+func TestAIStudioUnaryAnswerAndUsage(t *testing.T) {
+	ais := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2,"totalTokenCount":5}}`))
+	}))
+	t.Cleanup(ais.Close)
+	studio := NewAIStudio([]AIStudioKey{{Name: "k", Key: "k"}}, nil, ais.URL, nil)
+	var got []byte
+	w := httptest.NewRecorder()
+	served, _, err := studio.Serve(context.Background(), w, "/v1internal:generateContent", []byte(`{"model":"gemini-4-neon-high","request":{"contents":[]}}`), "gemini-4-neon-high",
+		AIStudioRelay{Unary: func(b []byte) { got = b }})
+	if !served || err != nil || !strings.HasPrefix(w.Body.String(), `{"response":`) {
+		t.Fatalf("served=%v err=%v body=%s", served, err, w.Body.String())
+	}
+	if u, _ := parseSSEData(got); u == nil || u.TotalTokenCount != 5 {
+		t.Fatalf("unary usage not passed on: %s", got)
+	}
+}
+
+func TestAIStudioCutOffUnaryAnswerIsNotServed(t *testing.T) {
+	ais := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "500")
+		_, _ = w.Write([]byte(`{"candidates":[`))
+	}))
+	t.Cleanup(ais.Close)
+	studio := NewAIStudio([]AIStudioKey{{Name: "k", Key: "k"}}, nil, ais.URL, nil)
+	w := httptest.NewRecorder()
+	served, _, _ := studio.Serve(context.Background(), w, "/v1internal:generateContent", []byte(`{"model":"gemini-4-neon-high","request":{"contents":[]}}`), "gemini-4-neon-high", AIStudioRelay{})
+	if served || w.Body.Len() != 0 {
+		t.Fatalf("a cut-off answer was sent as a success: served=%v body=%q", served, w.Body.String())
+	}
+}
