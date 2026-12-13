@@ -42,6 +42,7 @@ func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter 
 
 // requestTrace accumulates what happened to one proxied request for a single summary log line.
 type requestTrace struct {
+	planned   string // model the serve chain starts from (requested, or the forced primary)
 	start     time.Time
 	host      string // set for pass-through (non Cloud Code) traffic
 	path      string
@@ -160,4 +161,13 @@ func logThinkingRewrite(from, to, before, after string) {
 		return
 	}
 	log.Printf("rewrite %s->%s thinkingConfig %s => %s", from, to, before, after)
+}
+
+// chainStart is the model the serve chain started from: the forced primary when force_primary rewrote the
+// request, otherwise what the client asked for.
+func (t *requestTrace) chainStart() string {
+	if t.planned != "" {
+		return t.planned
+	}
+	return t.requested
 }

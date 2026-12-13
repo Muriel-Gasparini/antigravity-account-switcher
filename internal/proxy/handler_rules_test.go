@@ -375,8 +375,23 @@ func TestE2E_ModelListKeepsZeroWhenNoAccountCanServe(t *testing.T) {
 		env.engine.HandleExhaustion(ctx, a, "gemini-4-hydrogen-sonar")
 	}
 	out := env.engine.PoolQuotaView(ctx, "/v1internal:fetchAvailableModels", []byte(modelListBody))
-	if !strings.Contains(string(out), `"resetTime":"2026-12-03T12:43:07Z"`) || strings.Contains(string(out), `"gemini-4-hydrogen-sonar":{"quotaInfo":{"remainingFraction"`) {
-		t.Fatalf("when nobody can serve the model the upstream 0%% and reset time must be kept, got %s", out)
+	var doc struct {
+		Models map[string]struct {
+			QuotaInfo struct {
+				RemainingFraction *float64 `json:"remainingFraction"`
+				ResetTime         string   `json:"resetTime"`
+			} `json:"quotaInfo"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("decode: %v (%s)", err, out)
+	}
+	m, ok := doc.Models["gemini-4-hydrogen-sonar"]
+	if !ok {
+		t.Fatalf("hydrogen entry missing: %s", out)
+	}
+	if q := m.QuotaInfo; q.ResetTime != "2026-12-03T12:43:07Z" || (q.RemainingFraction != nil && *q.RemainingFraction != 0) {
+		t.Fatalf("when nobody can serve the model the upstream 0%% and reset time must be kept, got %+v", q)
 	}
 }
 

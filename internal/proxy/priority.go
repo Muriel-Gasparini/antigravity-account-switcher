@@ -198,7 +198,7 @@ func (f *FailoverEngine) ineligibleReason(ctx context.Context, a *domain.Account
 	if modelK != "" && f.marked(a.ID, modelKey(modelK)) {
 		return "blocked:" + modelKey(modelK)
 	}
-	if cat == CategoryGemini && f.geminiQuotaOut(a.ID) {
+	if cat == CategoryGemini && f.geminiQuotaOut(a.ID, modelK) {
 		return "gemini-quota-0%"
 	}
 	if f.isPaidOnlyKey(modelK) && f.knownFreeAccount(a.ID) {
@@ -211,7 +211,7 @@ func (f *FailoverEngine) ineligibleReason(ctx context.Context, a *domain.Account
 	now := time.Now().UTC()
 	for i := range buckets {
 		b := &buckets[i]
-		if b.category == cat && b.isExhausted() && !b.hasReset(now) {
+		if b.category == cat && b.isExhausted() && !b.hasReset(now) && bucketCoversModel(b, strictModel, modelK) {
 			return "quota-bucket-0%:" + b.bucketIDLower
 		}
 	}
@@ -284,6 +284,7 @@ func (f *FailoverEngine) bestEligible(ctx context.Context, accounts []*domain.Ac
 // (preferred accounts are returned to as soon as they have capacity again) and the per-model fallback
 // rules (Gemini on any account first; the Claude target only when no account can serve the Gemini model).
 // It returns the account and, when a rule already applies, the model the request must be rewritten to.
+// A nil account means no pool account may serve model (a paid-only model with only free accounts left).
 func (f *FailoverEngine) PickAccount(ctx context.Context, active *domain.Account, model string) (*domain.Account, string) {
 	if f == nil || active == nil || !f.routingEnabled() {
 		return active, ""
@@ -329,6 +330,10 @@ func (f *FailoverEngine) PickAccount(ctx context.Context, active *domain.Account
 		}
 	}
 	if best == nil {
+		if !modelLess && f.ineligibleReason(ctx, active, cat, "", modelK) == "paid-only" {
+			// Never send a paid-only model with a free account's token: nil tells the caller nothing can serve it.
+			return nil, ""
+		}
 		return active, ""
 	}
 	if best.ID != active.ID {
@@ -373,35 +378,8 @@ func (f *FailoverEngine) handleRoutedExhaustionLocked(
 	rule := f.ruleForLocked(failedModel)
 	primary := f.effectivePrimaryModel()
 
-	// Block the account for what just failed. Claude/GPT share one quota per account, so a Claude 429 blocks
-	// the family; Gemini quotas are per model, so Gemini failures only block that model.
 	modelK := f.routeKeyLocked(failedModel)
-	var markKey string
-	var markUntil time.Time
-	switch {
-	case kind == KindNeedsVerification:
-		markKey, markUntil = verificationKey, time.Now().Add(verificationHold)
-		log.Printf("route: %s needs Google account verification; skipping it for %s (verify it in a browser signed in as that account)", acc.Email, verificationHold)
-	case kind == KindUnavailable:
-		hold := unavailableHold
-		if f.notFoundStorm(acc.ID, modelK) {
-			// Many accounts say "not found" at once: most likely a Google incident. Block only briefly, and
-			// shorten blocks already placed for this model so traffic resumes as soon as Google recovers.
-			hold = capacityHold
-			f.shortenModelBlocks(modelKey(modelK), time.Now().Add(capacityHold))
-		}
-		markKey, markUntil = modelKey(modelK), time.Now().Add(hold)
-	case kind == KindCapacity:
-		markKey, markUntil = modelKey(modelK), time.Now().Add(capacityHold)
-	case cat == CategoryClaudeGPT:
-		markKey, markUntil = catKey(cat), f.holdFor(ctx, acc.ID, cat)
-	default:
-		markKey, markUntil = modelKey(modelK), f.holdFor(ctx, acc.ID, cat)
-	}
-	f.mark(acc.ID, markKey, markUntil)
-	if f.markListener != nil {
-		f.markListener(acc.Email, markKey, markUntil)
-	}
+	f.markExhaustedLocked(ctx, acc, failedModel, kind)
 
 	accounts, err := f.listAccounts(ctx)
 	if err != nil {
@@ -440,8 +418,8 @@ func (f *FailoverEngine) handleRoutedExhaustionLocked(
 			// not along the target's own rule (neon -> hydrogen), so a chain never wanders below what its
 			// rule allows.
 			targetsRule, chain := rule, []string(nil)
-			if origRule := f.ruleForLocked(originalModelFrom(ctx)); origRule != nil && origRule != rule && inChain(origRule.targets, failedModel) {
-				targetsRule, chain = nil, chainAfter(origRule.targets, failedModel)
+			if origRule := f.ruleForLocked(originalModelFrom(ctx)); origRule != nil && origRule != rule && inChain(origRule.targets, f.chainEntry(origRule.targets, failedModel)) {
+				targetsRule, chain = nil, chainAfter(origRule.targets, f.chainEntry(origRule.targets, failedModel))
 			}
 			if cand, tgt := f.firstServableTargetLocked(ctx, accounts, f.continuationTargets(targetsRule, chain, failedModel, originalModelFrom(ctx)), ""); cand != nil {
 				*events = append(*events, &domain.ProxyEvent{
@@ -462,7 +440,7 @@ func (f *FailoverEngine) handleRoutedExhaustionLocked(
 
 	// A Claude request failed (directly requested, or as the fallback target): try the next account that
 	// can serve this exact Claude model; otherwise the whole pool is out.
-	if next := f.bestEligible(ctx, accounts, cat, acc.ID, failedModel, ""); next != nil {
+	if next := f.bestEligible(ctx, accounts, cat, acc.ID, failedModel, modelK); next != nil {
 		*events = append(*events, &domain.ProxyEvent{
 			Type:      domain.EventTypeModelFallback,
 			AccountID: next.ID,
@@ -476,7 +454,7 @@ func (f *FailoverEngine) handleRoutedExhaustionLocked(
 	// rule-covered model (e.g. neon -> Opus -> hydrogen); a model the user picked directly is never swapped.
 	var chain []string
 	if r := f.ruleForLocked(originalModelFrom(ctx)); r != nil {
-		chain = chainAfter(r.targets, failedModel)
+		chain = chainAfter(r.targets, f.chainEntry(r.targets, failedModel))
 	}
 	rest := f.continuationTargets(nil, chain, failedModel, originalModelFrom(ctx))
 	if len(rest) > 0 && f.fallbackSecondaryEnabled {
@@ -522,9 +500,9 @@ func (f *FailoverEngine) firstServableTargetWithKeys(ctx context.Context, accoun
 		if cat == CategoryClaudeGPT {
 			if r := f.resolveModelID(t); r != t {
 				log.Printf("route: fallback target %s is not offered by any account; using %s", t, r)
-				t = r
+				t, key = r, strings.ToLower(NormalizeModelName(r))
 			}
-			strict, key = t, ""
+			strict = t
 		}
 		if cand := f.bestEligible(ctx, accounts, cat, excludeID, strict, key); cand != nil {
 			return cand, t
@@ -857,4 +835,84 @@ func (f *FailoverEngine) ServeChain(orig string) []string {
 	rule := f.ruleForLocked(orig)
 	f.mu.RUnlock()
 	return append([]string{orig}, f.continuationTargets(rule, nil, orig)...)
+}
+
+// markExhaustedLocked blocks acc for what just failed. Claude/GPT share one quota per account, so a Claude 429
+// blocks the family; Gemini quotas are per model, so Gemini failures only block that model.
+func (f *FailoverEngine) markExhaustedLocked(ctx context.Context, acc *domain.Account, failedModel string, kind ExhaustionKind) {
+	cat := CategorizeModel(failedModel)
+	modelK := f.routeKeyLocked(failedModel)
+	var markKey string
+	var markUntil time.Time
+	switch {
+	case kind == KindNeedsVerification:
+		markKey, markUntil = verificationKey, time.Now().Add(verificationHold)
+		log.Printf("route: %s needs Google account verification; skipping it for %s (verify it in a browser signed in as that account)", acc.Email, verificationHold)
+	case kind == KindUnavailable:
+		hold := unavailableHold
+		if f.notFoundStorm(acc.ID, modelK) {
+			// Many accounts say "not found" at once: most likely a Google incident. Block only briefly, and
+			// shorten blocks already placed for this model so traffic resumes as soon as Google recovers.
+			hold = capacityHold
+			f.shortenModelBlocks(modelKey(modelK), time.Now().Add(capacityHold))
+		}
+		markKey, markUntil = modelKey(modelK), time.Now().Add(hold)
+	case kind == KindCapacity:
+		markKey, markUntil = modelKey(modelK), time.Now().Add(capacityHold)
+	case cat == CategoryClaudeGPT:
+		markKey, markUntil = catKey(cat), f.holdFor(ctx, acc.ID, cat)
+	default:
+		markKey, markUntil = modelKey(modelK), f.holdFor(ctx, acc.ID, cat)
+	}
+	f.mark(acc.ID, markKey, markUntil)
+	if f.markListener != nil {
+		f.markListener(acc.Email, markKey, markUntil)
+	}
+
+}
+
+// RecordExhaustion only remembers that acc failed for model (so later requests avoid it), without choosing
+// where to go next. Used when a request is out of time and will not be retried.
+func (f *FailoverEngine) RecordExhaustion(ctx context.Context, acc *domain.Account, model string, kind ExhaustionKind) {
+	if f == nil || acc == nil || CategorizeModel(model) == CategoryUnknown {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.routingEnabledLocked() {
+		f.markExhaustedLocked(ctx, acc, model, kind)
+	}
+}
+
+// bucketCoversModel reports whether an exhausted quota bucket applies to the requested model. Family-wide
+// buckets ("gemini-5h", "3p-weekly") cover every model; a model-specific one (a Pro-only or Flash-only bucket)
+// covers only models of that kind, so an exhausted Pro bucket does not block Flash.
+func bucketCoversModel(b *cachedQuotaBucket, strictModel, modelK string) bool {
+	m := strings.ToLower(NormalizeModelName(strictModel))
+	if m == "" {
+		m = strings.ToLower(NormalizeModelName(modelK))
+	}
+	if m == "" || b.hasPro == b.hasFlash {
+		return true
+	}
+	if strings.Contains(b.bucketIDLower, m) || strings.Contains(b.displayNameLower, m) {
+		return true
+	}
+	return (b.hasPro && strings.Contains(m, "pro")) || (b.hasFlash && strings.Contains(m, "flash"))
+}
+
+// chainEntry maps a model that was actually sent back to its entry in a configured chain. A Claude target may
+// have been sent under a newer ID (claude-opus-5-5-medium resolved to claude-opus-5-6-medium); the chain still
+// holds the configured name, and continuing after a failure needs that position. Unknown models are returned as is.
+func (f *FailoverEngine) chainEntry(chain []string, sent string) string {
+	if inChain(chain, sent) {
+		return sent
+	}
+	want := strings.ToLower(NormalizeModelName(sent))
+	for _, t := range chain {
+		if strings.EqualFold(NormalizeModelName(f.resolveModelID(t)), want) {
+			return t
+		}
+	}
+	return sent
 }

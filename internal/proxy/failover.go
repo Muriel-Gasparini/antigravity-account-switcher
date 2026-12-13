@@ -1043,7 +1043,13 @@ func (f *FailoverEngine) HandleExhaustionKind(
 		f.markModelExhaustedLocked(acc.ID, secondary, secReset)
 	}
 
-	next, rotErr := f.rotateAccountLocked(ctx, acc, &eventsToEmit, failedModel)
+	// The handler resends the original model on the next account, so pick an account for that model, not for
+	// the secondary that just failed (an account without Claude may still serve the original Gemini request).
+	resend := originalModelFrom(ctx)
+	if resend == "" {
+		resend = failedModel
+	}
+	next, rotErr := f.rotateAccountLocked(ctx, acc, &eventsToEmit, resend)
 	if rotErr != nil {
 		return ActionRotateAccount, primary, nil, rotErr
 	}

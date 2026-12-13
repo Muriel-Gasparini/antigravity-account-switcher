@@ -322,3 +322,13 @@ func TestAIStudioCutOffUnaryAnswerIsNotServed(t *testing.T) {
 		t.Fatalf("a cut-off answer was sent as a success: served=%v body=%q", served, w.Body.String())
 	}
 }
+
+func TestE2E_AIStudioServesWithEmptyPool(t *testing.T) {
+	ais := newFakeAIStudio(t, func(model, key string) (int, string) { return 200, "" })
+	studio := NewAIStudio([]AIStudioKey{{Name: "k1", Key: "key-1"}}, nil, ais.URL, nil)
+	env := newRoutedEnvWith(t, func(token, path string) (int, string) { return 200, "" }, nil, []Option{WithAIStudio(studio)},
+		WithFallbackRules(userChainRules), WithContinueWith(nil), WithForcePrimary(false))
+	if code, body := genBody(t, env.server.URL, "gemini-4-neon-high"); code != 200 || !strings.Contains(body, "from gemini-4-neon") {
+		t.Fatalf("AI Studio must serve even without pool accounts, got %d %s", code, body)
+	}
+}

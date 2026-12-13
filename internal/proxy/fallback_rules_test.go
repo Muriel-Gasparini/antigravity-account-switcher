@@ -370,6 +370,12 @@ func TestRouting_RespectsGeminiQuotaReportedInModelList(t *testing.T) {
 	lister := func(ctx context.Context, token string) ([]*domain.ModelInfo, error) {
 		ms, err := rulesLister(ctx, token)
 		if token == "heavy-u" {
+			// The shared Gemini quota is gone: every listed Gemini model reports 0%.
+			for _, m := range ms {
+				if CategorizeModel(m.ID) == CategoryGemini {
+					m.QuotaExhaustedUntil = until
+				}
+			}
 			ms = append(ms, &domain.ModelInfo{ID: "gemini-3-flash", QuotaExhaustedUntil: until})
 		}
 		return ms, err
@@ -538,5 +544,81 @@ func TestAccountListCache_ReturnsPrivateCopies(t *testing.T) {
 		if x.AccessToken == "mutated" {
 			t.Fatal("cached accounts must not be shared with callers")
 		}
+	}
+}
+
+func TestRouting_PaidOnlyWithOnlyFreeAccountsLeftPicksNobody(t *testing.T) {
+	ctx := context.Background()
+	repo := pool()
+	engine := newRulesEngine(repo, WithFallbackRules([]config.FallbackRule{{Match: "neon", Target: "claude-opus-5-5-medium", PaidOnly: true}}))
+	for _, id := range []string{"u", "h1", "h2"} {
+		engine.HandleExhaustion(ctx, get(repo, id), "gemini-4-neon-high")
+		engine.HandleExhaustion(ctx, get(repo, id), "claude-opus-5-5-medium")
+	}
+	if acc, tgt := engine.PickAccount(ctx, get(repo, "s1"), "gemini-4-neon-high"); acc != nil {
+		t.Fatalf("a paid-only model must not be sent with a free account's token, got %s %q", acc.ID, tgt)
+	}
+}
+
+func TestRouting_OneExhaustedGeminiModelDoesNotBlockOthers(t *testing.T) {
+	ctx := context.Background()
+	repo := pool()
+	until := time.Now().Add(time.Hour)
+	lister := func(ctx context.Context, token string) ([]*domain.ModelInfo, error) {
+		ms, err := rulesLister(ctx, token)
+		if token == "heavy-u" {
+			ms = append(ms, &domain.ModelInfo{ID: "gemini-2.5-pro", QuotaExhaustedUntil: until}, &domain.ModelInfo{ID: "gemini-2.5-flash"})
+		}
+		return ms, err
+	}
+	engine := newRulesEngine(repo, WithModelAvailability(lister))
+	engine.prefetchPoolAvailability(ctx)
+	if acc, _ := engine.PickAccount(ctx, get(repo, "s1"), "gemini-2.5-flash"); acc.ID != "u" {
+		t.Fatalf("Pro at 0%% must not block Flash on u, got %s", acc.ID)
+	}
+	if acc, _ := engine.PickAccount(ctx, get(repo, "s1"), "gemini-2.5-pro"); acc.ID == "u" {
+		t.Fatalf("u reports 0%% for Pro and must be skipped for Pro")
+	}
+}
+
+func TestBucketCoversModel(t *testing.T) {
+	pro := &cachedQuotaBucket{bucketIDLower: "gemini-2.5-pro", hasPro: true}
+	shared := &cachedQuotaBucket{bucketIDLower: "gemini-5h"}
+	if bucketCoversModel(pro, "", "gemini-2.5-flash") || !bucketCoversModel(pro, "", "gemini-2.5-pro") {
+		t.Fatal("a Pro-only bucket must cover Pro and not Flash")
+	}
+	if !bucketCoversModel(shared, "", "gemini-2.5-flash") || !bucketCoversModel(shared, "", "neon") {
+		t.Fatal("a family-wide bucket covers every model")
+	}
+}
+
+func TestChainEntry_MapsRenamedTargetBackToItsChainPosition(t *testing.T) {
+	ctx := context.Background()
+	repo := pool()
+	engine := NewFailoverEngine(repo, nil, nil, WithModelAvailability(func(ctx context.Context, token string) ([]*domain.ModelInfo, error) {
+		return []*domain.ModelInfo{{ID: "claude-opus-6-0-medium"}, {ID: "gemini-4-hydrogen-high"}}, nil
+	}), WithAccountPriority(userPriority))
+	engine.prefetchPoolAvailability(ctx)
+	chain := []string{"claude-opus-5-5-medium", "gemini-4-hydrogen-high"}
+	if got := engine.chainEntry(chain, "claude-opus-6-0-medium"); got != "claude-opus-5-5-medium" {
+		t.Fatalf("sent ID must map back to the configured entry, got %q", got)
+	}
+	if rest := chainAfter(chain, engine.chainEntry(chain, "claude-opus-6-0-medium")); len(rest) != 1 || rest[0] != "gemini-4-hydrogen-high" {
+		t.Fatalf("chain must continue after the renamed target, got %v", rest)
+	}
+}
+
+func TestRouting_ClaudeCapacityRetriesSkipModelBlockedAccounts(t *testing.T) {
+	ctx := context.Background()
+	repo := pool()
+	engine := newRulesEngine(repo)
+	_, _, next, err := engine.HandleExhaustionKind(ctx, get(repo, "u"), "claude-opus-5-5-high", KindCapacity)
+	if err != nil || next == nil || next.ID == "u" {
+		t.Fatalf("first capacity error must move off u, got %+v %v", next, err)
+	}
+	first := next.ID
+	_, _, next, err = engine.HandleExhaustionKind(ctx, get(repo, first), "claude-opus-5-5-high", KindCapacity)
+	if err != nil || next == nil || next.ID == "u" || next.ID == first {
+		t.Fatalf("second capacity error must reach the third heavy account, not bounce back; got %+v %v", next, err)
 	}
 }

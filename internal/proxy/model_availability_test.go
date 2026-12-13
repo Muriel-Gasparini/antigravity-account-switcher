@@ -141,3 +141,20 @@ func TestBuildModelAvailEntry(t *testing.T) {
 		t.Fatalf("empty listing must not be treated as known")
 	}
 }
+
+// The handler resends the original (Gemini) request after a secondary (Claude) failure, so rotation must pick an
+// account that serves the original model, even one without Claude.
+func TestRotation_PicksAccountForResentOriginalModel(t *testing.T) {
+	repo := newMockAccountRepo()
+	exhausted := &domain.Account{ID: "h0", Email: "h0@x", AccessToken: "heavy-0", Status: domain.AccountStatusActive, IsActive: true}
+	swarm := &domain.Account{ID: "s1", Email: "s1@x", AccessToken: "swarm-1", Status: domain.AccountStatusActive}
+	repo.addAccount(exhausted)
+	repo.addAccount(swarm)
+
+	engine := newEntitlementEngine(repo, true)
+	ctx := WithOriginalModel(context.Background(), "gemini-3.1-pro-high")
+	_, _, next, err := engine.HandleExhaustion(ctx, exhausted, "claude-sonnet-5-5-high")
+	if err != nil || next == nil || next.ID != "s1" {
+		t.Fatalf("expected the Gemini-capable account s1 for the resent request, got next=%+v err=%v", next, err)
+	}
+}

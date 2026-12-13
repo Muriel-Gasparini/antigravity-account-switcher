@@ -512,9 +512,10 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	trace := &requestTrace{start: time.Now(), path: r.URL.Path}
 	defer func() {
 		trace.log(rec.status)
-		if h.cfg.OnModelSwap != nil && rec.status == http.StatusOK && trace.requested != "" && trace.model != "" &&
-			NormalizeModelName(trace.requested) != NormalizeModelName(trace.model) {
-			h.cfg.OnModelSwap(trace.requested, trace.model)
+		// Notify only about fallbacks (unavailability), not about a configured force_primary rewrite.
+		if base := trace.chainStart(); h.cfg.OnModelSwap != nil && rec.status == http.StatusOK && base != "" && trace.model != "" &&
+			NormalizeModelName(base) != NormalizeModelName(trace.model) {
+			h.cfg.OnModelSwap(base, trace.model)
 		}
 	}()
 
@@ -565,6 +566,17 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "" {
 					isPassThrough = true
 				} else {
+					// AI Studio does not need a pool account: let it serve before giving up.
+					if m, _, _ := ExtractModelFromRequest(r, buffered.Bytes()); m != "" && h.cfg.AIStudio != nil {
+						steps := h.aiStudioSteps(m, m, "")
+						if steps == nil && h.cfg.AIStudio.Supports(m) {
+							steps = []string{m}
+						}
+						trace.requested = m
+						if h.tryAIStudio(ctx, w, r.URL.Path, buffered.Bytes(), trace, map[string]bool{}, steps) {
+							return
+						}
+					}
 					w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 					w.WriteHeader(http.StatusServiceUnavailable)
 					_, _ = w.Write([]byte(`{"error":{"code":503,"message":"no active or available Google account","status":"UNAVAILABLE"}}`))
@@ -584,7 +596,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	origQuery := r.URL.RawQuery
 	origBody := buffered.Bytes()
 	aiTried := map[string]bool{}
-	trace.requested = origModel
+	trace.requested = origModel // what the client asked for (kept even if force_primary rewrites it below)
 
 	currentModel := origModel
 	currentPath := origPath
@@ -608,6 +620,8 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			currentPath = r.URL.Path
 			currentQuery = r.URL.RawQuery
 			currentBody = buffered.Bytes()
+			// Retries on other accounts start over from the forced request, not from what the client sent.
+			origPath, origQuery, origBody = currentPath, currentQuery, currentBody
 		}
 	}
 
@@ -618,7 +632,14 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isCloudCode && !isPassThrough && currentAcc != nil && h.failoverEngine != nil {
 		if origModel == "" && IsCatalogPath(r.URL.Path) {
 			currentAcc = h.failoverEngine.CatalogAccount(ctx, currentAcc)
-		} else if routeAcc, tgt := h.failoverEngine.PickAccount(ctx, currentAcc, origModel); routeAcc != nil {
+		} else if routeAcc, tgt := h.failoverEngine.PickAccount(ctx, currentAcc, origModel); routeAcc == nil && origModel != "" {
+			// Only accounts that may not use this (paid-only) model are left.
+			if h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, origModel, "")) {
+				return
+			}
+			writePoolExhausted(w, origModel)
+			return
+		} else if routeAcc != nil {
 			currentAcc = routeAcc
 			if tgt != "" && origModel != "" {
 				// No pool account can serve the requested model: let AI Studio try it (and any Gemini model
@@ -678,7 +699,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		maxAttempts = 0 // Pass-through doesn't rotate accounts
 	}
 
-	trace.requested = origModel
+	trace.planned = origModel
 	ctx = WithOriginalModel(ctx, origModel)
 	for attempt := 0; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
@@ -842,14 +863,15 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 
-				// If thought signature error persists or cross-model error occurred, trigger failover/rotation
-				if isThoughtSigErr || currentModel != origModel {
-					isExhausted = true
-				} else if resp.StatusCode == http.StatusNotFound && currentModel != "" && h.failoverEngine != nil &&
+				// A NOT_FOUND means this account is not entitled to the model. Classify it first, so the block
+				// stays on this model (not the whole family) even when the request was already rewritten.
+				if resp.StatusCode == http.StatusNotFound && currentModel != "" && h.failoverEngine != nil &&
 					h.failoverEngine.routingEnabled() && bytes.Contains(bodyBytes, []byte("NOT_FOUND")) {
-					// The account is not entitled to this model: try the next account instead of failing.
 					isExhausted = true
 					exhaustKind = KindUnavailable
+				} else if isThoughtSigErr || currentModel != origModel {
+					// Thought signature error persists or a rewritten request failed: fail over.
+					isExhausted = true
 				}
 			} else if resp.StatusCode == http.StatusForbidden {
 				bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -902,11 +924,8 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 				if h.failoverEngine != nil && h.cfg.FailoverBudget > 0 && time.Since(trace.start) > h.cfg.FailoverBudget {
 					// Out of time: still record what failed (so the next request avoids it), then answer now.
-					_, _, _, _ = h.failoverEngine.HandleExhaustionKind(ctx, currentAcc, currentModel, exhaustKind)
-					if h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, currentModel, "")) {
-						discardAndClose()
-						return
-					}
+					// Out of time: remember what failed (so the next request avoids it) but start no other attempt.
+					h.failoverEngine.RecordExhaustion(ctx, currentAcc, currentModel, exhaustKind)
 					forwardTerminal()
 					return
 				}
@@ -1054,8 +1073,13 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Max retries exceeded
-	if lastRespStatusCode > 0 && h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, currentModel, "")) {
+	// Max retries exceeded. AI Studio may serve the models the pool already tried, but not a planned target the
+	// pool never got to try (currentModel can be ahead of the last attempt).
+	upTo := ""
+	if !strings.EqualFold(NormalizeModelName(currentModel), NormalizeModelName(trace.model)) {
+		upTo = currentModel
+	}
+	if lastRespStatusCode > 0 && h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, trace.model, upTo)) {
 		return
 	}
 	if lastRespStatusCode > 0 {

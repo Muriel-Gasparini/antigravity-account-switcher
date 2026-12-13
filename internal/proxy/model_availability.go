@@ -40,9 +40,9 @@ type modelAvailEntry struct {
 	enabled map[ModelCategory]bool
 	ids     map[string]bool // lower-cased IDs of enabled models
 	expires time.Time
-	// quotaOutUntil: the account reported 0% Gemini quota until this time (Gemini quota is shared by all
-	// Gemini models of an account). Claude figures in the model list are not reliable and are ignored.
-	quotaOutUntil time.Time
+	// geminiOutUntil: for each listed Gemini model, until when the account reported 0% quota for it (zero when
+	// it has quota). Claude figures in the model list are not reliable and are ignored.
+	geminiOutUntil map[string]time.Time
 }
 
 // isModelDisabled reports whether an upstream model ID is a placeholder for a feature
@@ -52,7 +52,7 @@ func isModelDisabled(id string) bool {
 }
 
 func buildModelAvailEntry(models []*domain.ModelInfo, now time.Time) *modelAvailEntry {
-	entry := &modelAvailEntry{enabled: make(map[ModelCategory]bool), ids: make(map[string]bool)}
+	entry := &modelAvailEntry{enabled: make(map[ModelCategory]bool), ids: make(map[string]bool), geminiOutUntil: make(map[string]time.Time)}
 	if len(models) == 0 {
 		// An empty listing carries no information: fail open.
 		entry.expires = now.Add(modelAvailErrTTL)
@@ -64,8 +64,8 @@ func buildModelAvailEntry(models []*domain.ModelInfo, now time.Time) *modelAvail
 		if m == nil || m.Disabled || isModelDisabled(m.ID) {
 			continue
 		}
-		if CategorizeModel(m.ID) == CategoryGemini && m.QuotaExhaustedUntil.After(entry.quotaOutUntil) {
-			entry.quotaOutUntil = m.QuotaExhaustedUntil
+		if CategorizeModel(m.ID) == CategoryGemini {
+			entry.geminiOutUntil[strings.ToLower(NormalizeModelName(m.ID))] = m.QuotaExhaustedUntil
 		}
 		entry.ids[strings.ToLower(NormalizeModelName(m.ID))] = true
 		if cat := CategorizeModel(m.ID); cat != CategoryUnknown {
@@ -258,15 +258,40 @@ func (f *FailoverEngine) accountKnownToServeModel(accountID, model string) bool 
 	return e != nil && e.known && e.ids[strings.ToLower(NormalizeModelName(model))]
 }
 
-// geminiQuotaOut reports whether Google's own model list says the account has no Gemini quota right now.
-func (f *FailoverEngine) geminiQuotaOut(accountID string) bool {
+// geminiQuotaOut reports whether Google's own model list says the account has no quota for the Gemini model
+// (route key) right now. A listed model uses its own figure. A model the list does not show (premium models
+// are often missing) counts as out only when every listed Gemini model is out, i.e. the account's shared
+// Gemini quota is gone; one exhausted model must not block the others.
+func (f *FailoverEngine) geminiQuotaOut(accountID, modelK string) bool {
 	if f == nil || f.modelLister == nil {
 		return false
 	}
 	f.availMu.Lock()
 	defer f.availMu.Unlock()
 	e := f.modelAvail[accountID]
-	return e != nil && e.known && time.Now().Before(e.quotaOutUntil)
+	if e == nil || !e.known || len(e.geminiOutUntil) == 0 {
+		return false
+	}
+	now := time.Now()
+	key := strings.ToLower(NormalizeModelName(modelK))
+	matched, out := 0, 0
+	for id, until := range e.geminiOutUntil {
+		if key != "" && (id == key || strings.Contains(id, key)) {
+			matched++
+			if now.Before(until) {
+				out++
+			}
+		}
+	}
+	if matched > 0 {
+		return out == matched
+	}
+	for _, until := range e.geminiOutUntil {
+		if !now.Before(until) {
+			return false
+		}
+	}
+	return true
 }
 
 // knownFreeAccount reports whether the account is known to be a free account: its model list is known
