@@ -189,8 +189,8 @@ func runServe(args []string) {
 		accRepo,
 		broadcaster,
 		eventRepo,
-		proxy.WithMarkListener(func(email, key string, until time.Time) {
-			syncer.Publish(peersync.Mark{Email: email, Key: key, Until: until})
+		proxy.WithMarkListener(func(m proxy.SharedMark) {
+			syncer.Publish(peersync.Mark{Email: m.Email, Key: m.Key, Until: m.Until, Since: m.Since})
 		}),
 		proxy.WithQuotaRepository(quotaRepo),
 		proxy.WithModelFallback(cfg.ModelPrimary, cfg.ModelSecondary, cfg.FallbackSecondaryEnabled),
@@ -1009,7 +1009,7 @@ func (m markStore) ExportMarks(ctx context.Context) []peersync.Mark {
 	in := m.e.ExportMarks(ctx)
 	out := make([]peersync.Mark, 0, len(in))
 	for _, x := range in {
-		out = append(out, peersync.Mark{Email: x.Email, Key: x.Key, Until: x.Until})
+		out = append(out, peersync.Mark{Email: x.Email, Key: x.Key, Until: x.Until, Since: x.Since})
 	}
 	return out
 }
@@ -1017,7 +1017,7 @@ func (m markStore) ExportMarks(ctx context.Context) []peersync.Mark {
 func (m markStore) ImportMarks(ctx context.Context, marks []peersync.Mark) int {
 	in := make([]proxy.SharedMark, 0, len(marks))
 	for _, x := range marks {
-		in = append(in, proxy.SharedMark{Email: x.Email, Key: x.Key, Until: x.Until})
+		in = append(in, proxy.SharedMark{Email: x.Email, Key: x.Key, Until: x.Until, Since: x.Since})
 	}
 	return m.e.ImportMarks(ctx, in)
 }

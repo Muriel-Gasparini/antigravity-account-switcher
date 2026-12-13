@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -191,4 +192,72 @@ func TestUnreachablePeerIsLoggedOnceThenOnRecovery(t *testing.T) {
 		defer mu.Unlock()
 		return len(lines) == 2 && strings.Contains(lines[1], "working again after")
 	})
+}
+
+func TestTruncatedSnapshotIsAFailureNotARecovery(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[{"email":"u@x","key":"cat:gemini","until":"2099-01-01T00:00:00Z"},{"email":`))
+	}))
+	defer srv.Close()
+	store := newMem()
+	s, err := New(Config{
+		Token: "0123456789abcdef-token",
+		Peers: []string{srv.URL},
+		Logf: func(f string, a ...any) {
+			mu.Lock()
+			lines = append(lines, fmt.Sprintf(f, a...))
+			mu.Unlock()
+		},
+	}, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := s.PullOnce(context.Background()); n != 0 || store.has("u@x", "cat:gemini") {
+		t.Fatalf("a cut-off snapshot must not be imported, got %d", n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(lines) != 1 || !strings.Contains(lines[0], "failed") {
+		t.Fatalf("expected one failure line, got %v", lines)
+	}
+}
+
+func TestPushFailuresAreThrottled(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	addr := freeAddr(t)
+	s, err := New(Config{
+		Token: "0123456789abcdef-token",
+		Peers: []string{"http://" + addr},
+		Logf: func(f string, a ...any) {
+			mu.Lock()
+			lines = append(lines, fmt.Sprintf(f, a...))
+			mu.Unlock()
+		},
+		PullInterval: time.Hour,
+	}, newMem())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_ = s.Start(ctx)
+	defer s.Stop(context.Background())
+	for i := 0; i < 3; i++ {
+		s.Publish(Mark{Email: "u@x", Key: "cat:gemini", Until: time.Now().Add(time.Hour)})
+		time.Sleep(250 * time.Millisecond) // let each burst flush
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	pushes := 0
+	for _, l := range lines {
+		if strings.Contains(l, "push to") {
+			pushes++
+		}
+	}
+	if pushes != 1 {
+		t.Fatalf("expected one push failure line for repeated failures, got %v", lines)
+	}
 }

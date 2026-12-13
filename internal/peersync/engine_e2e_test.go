@@ -16,7 +16,7 @@ type engineStore struct{ e *proxy.FailoverEngine }
 func (s engineStore) ExportMarks(ctx context.Context) []Mark {
 	var out []Mark
 	for _, m := range s.e.ExportMarks(ctx) {
-		out = append(out, Mark{m.Email, m.Key, m.Until})
+		out = append(out, Mark{m.Email, m.Key, m.Until, m.Since})
 	}
 	return out
 }
@@ -24,7 +24,7 @@ func (s engineStore) ExportMarks(ctx context.Context) []Mark {
 func (s engineStore) ImportMarks(ctx context.Context, marks []Mark) int {
 	var in []proxy.SharedMark
 	for _, m := range marks {
-		in = append(in, proxy.SharedMark{Email: m.Email, Key: m.Key, Until: m.Until})
+		in = append(in, proxy.SharedMark{Email: m.Email, Key: m.Key, Until: m.Until, Since: m.Since})
 	}
 	return s.e.ImportMarks(ctx, in)
 }
@@ -52,8 +52,8 @@ func TestTwoMachinesShareExhaustion(t *testing.T) {
 
 	aAddr, bAddr := freeAddr(t), freeAddr(t)
 	var syncA *Syncer
-	engA := proxy.NewFailoverEngine(repoA, nil, nil, append(opts(), proxy.WithMarkListener(func(email, key string, until time.Time) {
-		syncA.Publish(Mark{email, key, until})
+	engA := proxy.NewFailoverEngine(repoA, nil, nil, append(opts(), proxy.WithMarkListener(func(m proxy.SharedMark) {
+		syncA.Publish(Mark{m.Email, m.Key, m.Until, m.Since})
 	}))...)
 	engB := proxy.NewFailoverEngine(repoB, nil, nil, opts()...)
 

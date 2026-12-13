@@ -296,7 +296,7 @@ func TestSharedMarks_ImportSafety(t *testing.T) {
 	ctx := context.Background()
 	repo := pool()
 	announced := 0
-	engine := newRulesEngine(repo, WithMarkListener(func(string, string, time.Time) { announced++ }))
+	engine := newRulesEngine(repo, WithMarkListener(func(SharedMark) { announced++ }))
 	now := time.Now()
 
 	n := engine.ImportMarks(ctx, []SharedMark{
@@ -620,5 +620,65 @@ func TestRouting_ClaudeCapacityRetriesSkipModelBlockedAccounts(t *testing.T) {
 	_, _, next, err = engine.HandleExhaustionKind(ctx, get(repo, first), "claude-opus-5-5-high", KindCapacity)
 	if err != nil || next == nil || next.ID == "u" || next.ID == first {
 		t.Fatalf("second capacity error must reach the third heavy account, not bounce back; got %+v %v", next, err)
+	}
+}
+
+// Marks travel with the full model ID: a peer whose rules key neon as "neon" and one with no rules (key
+// "gemini-4-neon-high") still block the same thing.
+func TestSharedMarks_UseModelIDAcrossDifferentRules(t *testing.T) {
+	ctx := context.Background()
+	withRules := newRulesEngine(pool())
+	var published []SharedMark
+	withRules.markListener = func(m SharedMark) { published = append(published, m) }
+	withRules.HandleExhaustion(ctx, get(withRules.accountRepo.(*mockAccountRepo), "u"), "gemini-4-neon-high")
+	if len(published) != 1 || published[0].Key != "model:gemini-4-neon-high" || published[0].Since.IsZero() {
+		t.Fatalf("expected the full model ID with a since time, got %+v", published)
+	}
+	for _, m := range withRules.ExportMarks(ctx) {
+		if m.Key == "model:neon" {
+			t.Fatalf("exported a local rule key: %+v", m)
+		}
+	}
+
+	repo := pool()
+	plain := NewFailoverEngine(repo, nil, nil, WithModelAvailability(rulesLister), WithAccountPriority(userPriority))
+	plain.prefetchPoolAvailability(ctx)
+	if n := plain.ImportMarks(ctx, published); n != 1 {
+		t.Fatalf("import: %d", n)
+	}
+	if acc, _ := plain.PickAccount(ctx, get(repo, "u"), "gemini-4-neon-high"); acc.ID == "u" {
+		t.Fatalf("the imported neon block must apply on an instance without rules")
+	}
+	// And the reverse: an instance with a neon rule maps the model ID onto its own key.
+	repo2 := pool()
+	ruled := newRulesEngine(repo2)
+	ruled.ImportMarks(ctx, []SharedMark{{Email: "u@x", Key: "model:gemini-4-neon-high", Until: time.Now().Add(time.Hour), Since: time.Now()}})
+	if !ruled.marked("u", modelKey("neon")) {
+		t.Fatalf("model ID must map to the local rule key")
+	}
+}
+
+// After a pool-wide shortening (likely Google incident), a peer's older copy of a long block must not bring
+// it back, while a fresh exhaustion is still accepted.
+func TestSharedMarks_StaleCopyCannotUndoShortening(t *testing.T) {
+	ctx := context.Background()
+	repo := pool()
+	engine := newRulesEngine(repo)
+	before := time.Now().Add(-time.Minute)
+	engine.shortenModelBlocks(modelKey("neon"), time.Now().Add(capacityHold))
+
+	engine.ImportMarks(ctx, []SharedMark{{Email: "u@x", Key: "model:gemini-4-neon-high", Until: time.Now().Add(3 * time.Hour), Since: before}})
+	engine.exhMu.Lock()
+	got := engine.exhausted["u"][modelKey("neon")]
+	engine.exhMu.Unlock()
+	if got.After(time.Now().Add(capacityHold + time.Second)) {
+		t.Fatalf("stale copy restored a long block: until %v", got)
+	}
+	engine.ImportMarks(ctx, []SharedMark{{Email: "u@x", Key: "model:gemini-4-neon-high", Until: time.Now().Add(3 * time.Hour), Since: time.Now().Add(time.Second)}})
+	engine.exhMu.Lock()
+	got = engine.exhausted["u"][modelKey("neon")]
+	engine.exhMu.Unlock()
+	if got.Before(time.Now().Add(holdMax - time.Minute)) {
+		t.Fatalf("a new exhaustion after the shortening must be accepted, got until %v", got)
 	}
 }

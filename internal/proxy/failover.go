@@ -167,6 +167,8 @@ type FailoverEngine struct {
 	// Routing state, each guarded by its own mutex (always acquired after f.mu, never held across I/O).
 	exhMu      sync.Mutex
 	exhausted  map[string]map[string]time.Time
+	markMeta   map[string]map[string]markInfo // account -> key -> where the mark came from (for peers)
+	shortened  map[string]shortening          // key -> latest pool-wide shortening of that key's blocks
 	lastCat    ModelCategory
 	lastModelK string
 	explained  map[string]time.Time
@@ -176,7 +178,7 @@ type FailoverEngine struct {
 	acctCache   []*domain.Account
 	acctCacheAt time.Time
 
-	markListener func(email, key string, until time.Time)
+	markListener func(SharedMark)
 	bucketMu     sync.Mutex
 	bucketSnaps  map[string]*bucketSnap
 

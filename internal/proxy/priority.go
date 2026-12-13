@@ -81,12 +81,34 @@ func (f *FailoverEngine) routingEnabled() bool {
 func catKey(cat ModelCategory) string { return "cat:" + cat.String() }
 func modelKey(k string) string        { return "model:" + k }
 
+// markInfo says when a mark was learned and, for model marks, the full model name. Peers may have different
+// fallback rules (and so different route keys), so marks travel with the model name, not the local key.
+type markInfo struct {
+	since time.Time
+	model string // "model:<normalized model id>", empty for family and verification marks
+}
+
+// shortening records that every block for a key was capped at cap at time at (a likely Google incident).
+type shortening struct{ at, cap time.Time }
+
 // mark records that an account cannot serve a family ("cat:…") or a specific model ("model:…") until t.
 func (f *FailoverEngine) mark(accountID, key string, until time.Time) {
+	f.markFrom(accountID, key, until, markInfo{since: time.Now()})
+}
+
+func (f *FailoverEngine) markFrom(accountID, key string, until time.Time, info markInfo) {
 	f.exhMu.Lock()
 	defer f.exhMu.Unlock()
+	f.setMarkLocked(accountID, key, until, info)
+}
+
+func (f *FailoverEngine) setMarkLocked(accountID, key string, until time.Time, info markInfo) {
 	if f.exhausted == nil {
 		f.exhausted = make(map[string]map[string]time.Time)
+		f.markMeta = make(map[string]map[string]markInfo)
+	}
+	if f.markMeta == nil {
+		f.markMeta = make(map[string]map[string]markInfo)
 	}
 	m := f.exhausted[accountID]
 	if m == nil {
@@ -94,6 +116,12 @@ func (f *FailoverEngine) mark(accountID, key string, until time.Time) {
 		f.exhausted[accountID] = m
 	}
 	m[key] = until
+	mi := f.markMeta[accountID]
+	if mi == nil {
+		mi = make(map[string]markInfo)
+		f.markMeta[accountID] = mi
+	}
+	mi[key] = info
 }
 
 func (f *FailoverEngine) marked(accountID string, keys ...string) bool {
@@ -574,15 +602,25 @@ func IsCapacityResponse(statusCode int, body []byte) bool {
 
 // WithMarkListener registers a callback invoked whenever this instance learns that an account cannot
 // serve a model family/model until a given time (used to share that knowledge with peer instances).
-func WithMarkListener(fn func(email, key string, until time.Time)) FailoverOption {
+func WithMarkListener(fn func(SharedMark)) FailoverOption {
 	return func(f *FailoverEngine) { f.markListener = fn }
 }
 
 // SharedMark is an exhaustion fact exchanged with peer instances (accounts are identified by e-mail).
+// Model marks carry the full model ID ("model:gemini-4-neon-high"), never a local rule key, so peers with
+// different fallback rules agree on what is blocked. Since is when the fact was first learned.
 type SharedMark struct {
 	Email string
 	Key   string
 	Until time.Time
+	Since time.Time
+}
+
+func (i markInfo) sharedKey(localKey string) string {
+	if i.model != "" {
+		return i.model
+	}
+	return localKey
 }
 
 // ExportMarks returns every currently active exhaustion mark.
@@ -608,7 +646,8 @@ func (f *FailoverEngine) ExportMarks(ctx context.Context) []SharedMark {
 		}
 		for k, until := range m {
 			if now.Before(until) {
-				out = append(out, SharedMark{Email: email, Key: k, Until: until})
+				info := f.markMeta[id][k]
+				out = append(out, SharedMark{Email: email, Key: info.sharedKey(k), Until: until, Since: info.since})
 			}
 		}
 	}
@@ -617,11 +656,23 @@ func (f *FailoverEngine) ExportMarks(ctx context.Context) []SharedMark {
 
 // ImportMarks applies marks learned by a peer. Unknown accounts and expired marks are ignored, marks are
 // only ever extended (never shortened), and a peer can block an account for at most holdMax from now.
+// A mark learned before this instance shortened that model's blocks (a likely Google incident) is capped
+// the same way, so a stale copy cannot bring a long block back; a newer exhaustion is still accepted.
 // Imported marks are not re-announced, so peers cannot ping-pong. Returns how many marks were applied.
 func (f *FailoverEngine) ImportMarks(ctx context.Context, marks []SharedMark) int {
 	if len(marks) == 0 {
 		return 0
 	}
+	// Map each peer model ID to this instance's route key (its fallback rules may differ).
+	localKeys := make([]string, len(marks))
+	f.mu.RLock()
+	for i, m := range marks {
+		localKeys[i] = m.Key
+		if model, ok := strings.CutPrefix(m.Key, "model:"); ok && model != "" {
+			localKeys[i] = modelKey(f.routeKeyLocked(model))
+		}
+	}
+	f.mu.RUnlock()
 	accounts, err := f.listAccounts(ctx)
 	if err != nil {
 		return 0
@@ -640,24 +691,30 @@ func (f *FailoverEngine) ImportMarks(ctx context.Context, marks []SharedMark) in
 	if f.exhausted == nil {
 		f.exhausted = make(map[string]map[string]time.Time)
 	}
-	for _, m := range marks {
+	for i, m := range marks {
+		key := localKeys[i]
 		id, ok := idByEmail[strings.ToLower(strings.TrimSpace(m.Email))]
-		if !ok || !now.Before(m.Until) || !(strings.HasPrefix(m.Key, "cat:") || strings.HasPrefix(m.Key, "model:") || m.Key == verificationKey) {
+		if !ok || !now.Before(m.Until) || !(strings.HasPrefix(key, "cat:") || strings.HasPrefix(key, "model:") || key == verificationKey) {
 			continue
 		}
 		until := m.Until
 		if until.After(limit) {
 			until = limit
 		}
-		cur := f.exhausted[id]
-		if cur == nil {
-			cur = make(map[string]time.Time)
-			f.exhausted[id] = cur
+		if s, ok := f.shortened[key]; ok && m.Since.Before(s.at) && until.After(s.cap) {
+			until = s.cap
+			if !now.Before(until) {
+				continue
+			}
 		}
-		if existing, ok := cur[m.Key]; ok && !until.After(existing) {
+		if existing, ok := f.exhausted[id][key]; ok && !until.After(existing) {
 			continue
 		}
-		cur[m.Key] = until
+		info := markInfo{since: m.Since}
+		if strings.HasPrefix(m.Key, "model:") {
+			info.model = m.Key
+		}
+		f.setMarkLocked(id, key, until, info)
 		applied++
 	}
 	return applied
@@ -782,6 +839,16 @@ func (f *FailoverEngine) shortenModelBlocks(key string, until time.Time) {
 			m[key] = until
 		}
 	}
+	if f.shortened == nil {
+		f.shortened = make(map[string]shortening)
+	}
+	now := time.Now()
+	for k, s := range f.shortened {
+		if now.Sub(s.at) > holdMax {
+			delete(f.shortened, k)
+		}
+	}
+	f.shortened[key] = shortening{at: now, cap: until}
 }
 
 const accountsCacheTTL = time.Second
@@ -864,9 +931,13 @@ func (f *FailoverEngine) markExhaustedLocked(ctx context.Context, acc *domain.Ac
 	default:
 		markKey, markUntil = modelKey(modelK), f.holdFor(ctx, acc.ID, cat)
 	}
-	f.mark(acc.ID, markKey, markUntil)
+	info := markInfo{since: time.Now()}
+	if strings.HasPrefix(markKey, "model:") {
+		info.model = modelKey(strings.ToLower(NormalizeModelName(failedModel)))
+	}
+	f.markFrom(acc.ID, markKey, markUntil, info)
 	if f.markListener != nil {
-		f.markListener(acc.Email, markKey, markUntil)
+		f.markListener(SharedMark{Email: acc.Email, Key: info.sharedKey(markKey), Until: markUntil, Since: info.since})
 	}
 
 }

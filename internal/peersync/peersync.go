@@ -22,10 +22,14 @@ import (
 )
 
 // Mark is one shared exhaustion fact. Accounts are identified by e-mail (IDs may differ per machine).
+// Key is "cat:<family>", "verify" or "model:<full model ID>" (not a local fallback-rule key, so instances
+// with different rules agree). Since is when the fact was first learned; receivers use it to drop stale
+// copies of blocks they have already shortened. Older peers omit it.
 type Mark struct {
 	Email string    `json:"email"`
 	Key   string    `json:"key"`
 	Until time.Time `json:"until"`
+	Since time.Time `json:"since,omitempty"`
 }
 
 // Store is implemented by the failover engine.
@@ -257,7 +261,11 @@ func (s *Syncer) pushLoop(ctx context.Context) {
 			}
 			for _, p := range s.cfg.Peers {
 				if err := s.push(ctx, p, batch); err != nil {
-					s.cfg.Logf("peersync: push to %s failed: %v", p, err)
+					if ctx.Err() == nil {
+						s.noteFailure("push to", p, err)
+					}
+				} else {
+					s.noteSuccess("push to", p)
 				}
 			}
 		}
@@ -301,13 +309,19 @@ func (s *Syncer) PullOnce(ctx context.Context) int {
 			continue
 		}
 		var marks []Mark
-		if resp.StatusCode == http.StatusOK {
-			_ = json.NewDecoder(io.LimitReader(resp.Body, maxBody)).Decode(&marks)
-			s.noteSuccess("pull from", p)
-		} else {
+		if resp.StatusCode != http.StatusOK {
 			s.noteFailure("pull from", p, fmt.Errorf("status %d", resp.StatusCode))
+			resp.Body.Close()
+			continue
 		}
+		// One byte over the limit tells a cut-off snapshot from a complete one.
+		err = json.NewDecoder(io.LimitReader(resp.Body, maxBody+1)).Decode(&marks)
 		resp.Body.Close()
+		if err != nil {
+			s.noteFailure("pull from", p, fmt.Errorf("bad snapshot: %w", err))
+			continue
+		}
+		s.noteSuccess("pull from", p)
 		total += s.store.ImportMarks(ctx, marks)
 	}
 	return total

@@ -34,8 +34,10 @@ var (
 	// "quotaResetTimeStamp":"2026-12-03T14:55:34Z"
 	reResetStamp = regexp.MustCompile(`(?i)"(?:quotaResetTimeStamp|quotaResetTimestamp|resetTime)"\s*:\s*"([^"]+)"`)
 	// Free text: "Your quota will reset after 2h30m5s." / "Please retry in 34.5s" / "refresh in 2 hours, 27 minutes".
-	reDelayText = regexp.MustCompile(`(?i)(?:reset after|retry in|retry after|refresh in|reset in)\s+((?:\d+(?:\.\d+)?\s*(?:ms|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*(?:and\s+)?)+)`)
-	reDurPart   = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(ms|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b`)
+	// A part is a number followed by a run of letters: "1h2m3.5s" splits at each digit, "2 hours, 27 minutes"
+	// at the spaces. The letters are checked against known units in parseLooseDuration.
+	reDelayText = regexp.MustCompile(`(?i)(?:reset after|retry in|retry after|refresh in|reset in)\s+((?:\d+(?:\.\d+)?\s*[a-z]+[\s,]*(?:and\s+)?)+)`)
+	reDurPart   = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*([a-z]+)`)
 )
 
 // parseLooseDuration understands "34.5s", "1h2m3.5s" and "2 hours, 27 minutes".
@@ -48,15 +50,17 @@ func parseLooseDuration(s string) time.Duration {
 			continue
 		}
 		var unit time.Duration
-		switch u := strings.ToLower(m[2]); {
-		case u == "ms":
+		switch strings.ToLower(m[2]) {
+		case "ms":
 			unit = time.Millisecond
-		case strings.HasPrefix(u, "h"):
+		case "h", "hr", "hrs", "hour", "hours":
 			unit = time.Hour
-		case strings.HasPrefix(u, "m"):
+		case "m", "min", "mins", "minute", "minutes":
 			unit = time.Minute
-		default:
+		case "s", "sec", "secs", "second", "seconds":
 			unit = time.Second
+		default:
+			continue // not a duration unit ("5 more", "3 accounts")
 		}
 		total += time.Duration(v * float64(unit))
 		found = true
