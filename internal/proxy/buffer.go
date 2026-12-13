@@ -7,7 +7,7 @@ import (
 	"net/http"
 )
 
-// DefaultMaxBodyBytes is the default maximum request body size (256MB). Long Antigravity conversations
+// DefaultMaxBodyBytes is the default maximum request body size (256MiB). Long Antigravity conversations
 // (screenshots, big tool outputs) exceed 32MB; Google decides what it accepts, the pool only needs a
 // safety cap against runaway memory use.
 const DefaultMaxBodyBytes = 256 * 1024 * 1024

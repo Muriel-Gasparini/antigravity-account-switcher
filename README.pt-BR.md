@@ -297,7 +297,7 @@ antigravity-account-switcher config set fallback_secondary_enabled true
 |   +--------------------+     +-------------------------------+   |
 |   |   Dashboard Web    |     |     Proxy Reverso em Processo |   |
 |   |  (HTML5/Tailwind)  |     | * Bearer Token Dinâmico       |   |
-|   |  http://127.0.0.1  |     | * Buffer de Replay de 100MB   |   |
+|   |  http://127.0.0.1  |     | * Buffer de Replay de 256MiB  |   |
 |   +---------+----------+     | * Túnel RFC 7231 CONNECT      |   |
 |             |                +---------------+---------------+   |
 |             v                                |                   |

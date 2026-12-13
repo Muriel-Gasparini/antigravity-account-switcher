@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -65,15 +66,27 @@ func WithExternalProxy(url string) Option {
 	return func(c *Config) { c.ExternalProxy = strings.TrimRight(strings.TrimSpace(url), "/") }
 }
 
-// externalProxyHealthy reports whether a running switcher answers on url.
+// externalProxyHealthy reports whether a running switcher with its proxy enabled answers on url. Only
+// the switcher's own health answer counts: a frontend that serves the dashboard (200 with HTML) but does
+// not forward proxy calls is rejected.
 func externalProxyHealthy(url string) bool {
 	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(url + "/healthz")
+	resp, err := client.Get(url + web.ProxyHealthPath)
 	if err != nil {
 		return false
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var h struct {
+		Service string `json:"service"`
+		Proxy   bool   `json:"proxy"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&h); err != nil {
+		return false
+	}
+	return h.Service == web.ProxyHealthService && h.Proxy
 }
 
 // WithPort sets the switcher listening port (0 allocates a random ephemeral port).
@@ -187,6 +200,9 @@ func Wrap(ctx context.Context, cmdArgs []string, opts ...Option) (int, error) {
 		if externalProxyHealthy(cfg.ExternalProxy) {
 			fmt.Printf("\n==> Attaching to shared switcher pool at %s\n", cfg.ExternalProxy)
 			fmt.Printf("    Supervising:   %s\n\n", cmdArgs[0])
+			if cfg.OpenBrowser {
+				_ = openInBrowser(cfg.ExternalProxy + "/")
+			}
 			return superviseChild(ctx, cfg, cmdArgs, cfg.ExternalProxy)
 		}
 		fmt.Fprintf(cfg.Stderr, "Warning: shared switcher at %s is unreachable; starting a private in-process proxy instead\n", cfg.ExternalProxy)

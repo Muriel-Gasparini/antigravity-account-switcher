@@ -158,11 +158,11 @@ type FailoverEngine struct {
 	// which is always acquired after f.mu and never held across I/O.
 	// Per-model fallback rules and account priority (see fallback_rules.go, priority.go).
 	rules                []fallbackRule
-	priority             map[string]int
+	priority             atomic.Pointer[map[string]int] // e-mail -> rank; swapped whole by SetRouting
 	forcePrimaryDisabled bool
-	paidOnlyKeys         atomic.Value // map[string]bool
-	ruleKeys             atomic.Value // []string
-	continueWith         []string     // last-resort models (set at construction)
+	paidOnlyKeys         atomic.Value             // map[string]bool
+	ruleKeys             atomic.Value             // []string
+	continueWith         atomic.Pointer[[]string] // last-resort models; swapped whole by SetRouting
 
 	// Routing state, each guarded by its own mutex (always acquired after f.mu, never held across I/O).
 	exhMu      sync.Mutex

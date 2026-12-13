@@ -313,6 +313,7 @@ const modelListBody = `{"models":{` +
 func TestE2E_ModelListLimitsDescribeThePool(t *testing.T) {
 	for _, gz := range []bool{false, true} {
 		env := newRoutedEnv(t, func(string, string) (int, string) { return 200, "" }, standardAccounts())
+		seedGeminiQuota(env, 0.6)
 		// Replace the fake upstream with one that serves a model list where u's Gemini is at 0%.
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -398,10 +399,30 @@ func TestE2E_ModelListKeepsZeroWhenNoAccountCanServe(t *testing.T) {
 func TestPoolQuotaView_SummaryGroups(t *testing.T) {
 	env := newRoutedEnv(t, func(string, string) (int, string) { return 200, "" }, standardAccounts())
 	in := `{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"g5","window":"5h","remainingFraction":0,"resetTime":"2026-12-03T12:00:00Z"}]}]}`
+	// Without quota data for the serving account the upstream values stay: no evidence quota is back.
+	if out := env.engine.PoolQuotaView(context.Background(), "/v1internal:retrieveUserQuotaSummary", []byte(in)); string(out) != in {
+		t.Fatalf("unknown pool quota must keep the upstream values, got %s", out)
+	}
+	seedGeminiQuota(env, 0.6)
 	out := env.engine.PoolQuotaView(context.Background(), "/v1internal:retrieveUserQuotaSummary", []byte(in))
-	if strings.Contains(string(out), "resetTime") || !strings.Contains(string(out), `"remainingFraction":1`) {
+	if strings.Contains(string(out), "resetTime") || !strings.Contains(string(out), `"remainingFraction":0.6`) {
 		t.Fatalf("summary group must reflect the pool, got %s", out)
 	}
+}
+
+// seedGeminiQuota gives every account a known 5h Gemini bucket with the given fraction left.
+func seedGeminiQuota(env *routedEnv, fraction float64) {
+	ctx := context.Background()
+	accounts, _ := env.repo.List(ctx)
+	for _, a := range accounts {
+		_ = env.engine.quotaRepo.UpsertBuckets(ctx, []*domain.QuotaBucket{{
+			AccountID: a.ID, BucketID: "gemini-5h", DisplayName: "Gemini 5h", Window: "5h",
+			RemainingFraction: fraction, RemainingAmount: 100, ResetTime: time.Now().Add(5 * time.Hour),
+		}})
+	}
+	env.engine.bucketMu.Lock()
+	env.engine.bucketSnaps = nil // drop snapshots read before the seed
+	env.engine.bucketMu.Unlock()
 }
 
 func TestE2E_429ContinuesWithAvailableModel(t *testing.T) {

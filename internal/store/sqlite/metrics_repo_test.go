@@ -265,4 +265,12 @@ func TestMetricsRepository_NonAccountSourceAndCascade(t *testing.T) {
 	if s, _ := metricsRepo.GetSummary(ctx, "aistudio", "lifetime"); s.TotalRequests != 1 {
 		t.Fatalf("aistudio metrics lost on account delete: %+v", s)
 	}
+
+	// A usage write that lands after the delete must not bring the account's metrics back.
+	if err := metricsRepo.Record(ctx, &domain.TokenMetric{AccountID: "acc-c", PromptTokens: 1}); err != nil {
+		t.Fatalf("late write must be dropped quietly, got %v", err)
+	}
+	if s, _ := metricsRepo.GetSummary(ctx, "acc-c", "lifetime"); s.TotalRequests != 0 {
+		t.Fatalf("late write re-created metrics of a deleted account: %+v", s)
+	}
 }

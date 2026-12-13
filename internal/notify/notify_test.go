@@ -2,23 +2,30 @@ package notify
 
 import (
 	"context"
-	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestOnceRateLimitsPerKey(t *testing.T) {
-	var sent int32
-	n := &Notifier{last: map[string]time.Time{}, bin: "fake", send: func(context.Context, string, string, string) error {
-		atomic.AddInt32(&sent, 1)
+	sent := make(chan string, 4)
+	n := &Notifier{last: map[string]time.Time{}, bin: "fake", send: func(_ context.Context, _, _, body string) error {
+		sent <- body
 		return nil
 	}}
 	if !n.Once("a", time.Hour, "t", "b") || n.Once("a", time.Hour, "t", "b") || !n.Once("b", time.Hour, "t", "b") {
 		t.Fatal("expected first call per key to send and repeats to be suppressed")
 	}
-	time.Sleep(50 * time.Millisecond)
-	if atomic.LoadInt32(&sent) != 2 {
-		t.Fatalf("expected 2 notifications, got %d", sent)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-sent:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("notification %d was never sent", i+1)
+		}
+	}
+	select {
+	case <-sent:
+		t.Fatal("a suppressed repeat was sent")
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 

@@ -39,8 +39,9 @@ func readQuotaViewBody(resp *http.Response) (raw []byte, decoded []byte, ok bool
 			return raw, nil, false
 		}
 		defer zr.Close()
-		dec, err := io.ReadAll(io.LimitReader(zr, maxQuotaViewBody))
-		if err != nil {
+		// Read one byte past the limit: a body that expands beyond it is forwarded untouched.
+		dec, err := io.ReadAll(io.LimitReader(zr, maxQuotaViewBody+1))
+		if err != nil || len(dec) > maxQuotaViewBody {
 			return raw, nil, false
 		}
 		return raw, dec, true
@@ -49,8 +50,9 @@ func readQuotaViewBody(resp *http.Response) (raw []byte, decoded []byte, ok bool
 }
 
 // poolFraction is what to report for a family/model the pool can serve: the serving account's own
-// remaining fraction for that family (window-specific when known), or 1 when it reports no bucket.
-func (f *FailoverEngine) poolFraction(ctx context.Context, a *domain.Account, cat ModelCategory, window string) float64 {
+// remaining fraction for that family (window-specific when known). ok is false when the account has no
+// matching bucket with quota left; the upstream value is then kept rather than claiming quota is back.
+func (f *FailoverEngine) poolFraction(ctx context.Context, a *domain.Account, cat ModelCategory, window string) (fraction float64, ok bool) {
 	best := -1.0
 	now := time.Now().UTC()
 	for _, b := range f.freshBuckets(ctx, a.ID) {
@@ -69,9 +71,9 @@ func (f *FailoverEngine) poolFraction(ctx context.Context, a *domain.Account, ca
 		}
 	}
 	if best <= 0 {
-		return 1
+		return 0, false
 	}
-	return best
+	return best, true
 }
 
 // servingAccount returns the account the pool would use for model (nil when none can serve it).
@@ -126,7 +128,7 @@ func (f *FailoverEngine) PoolQuotaView(ctx context.Context, path string, body []
 				continue
 			}
 			cur, _ := qi["remainingFraction"].(float64)
-			if pf := f.poolFraction(ctx, acc, CategorizeModel(id), ""); pf > cur {
+			if pf, known := f.poolFraction(ctx, acc, CategorizeModel(id), ""); known && pf > cur {
 				qi["remainingFraction"] = pf
 				delete(qi, "resetTime")
 				changed = true
@@ -164,7 +166,7 @@ func (f *FailoverEngine) PoolQuotaView(ctx context.Context, path string, body []
 				}
 				window, _ := b["window"].(string)
 				cur, _ := b["remainingFraction"].(float64)
-				if pf := f.poolFraction(ctx, acc, cat, window); pf > cur {
+				if pf, known := f.poolFraction(ctx, acc, cat, window); known && pf > cur {
 					b["remainingFraction"] = pf
 					delete(b, "resetTime")
 					changed = true

@@ -70,7 +70,10 @@ func Open(dbPath string) (*DB, error) {
 	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
 		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
 			if fi, statErr := os.Stat(p); statErr == nil && fi.Mode().Perm()&0o077 != 0 {
-				_ = os.Chmod(p, 0o600)
+				if err := os.Chmod(p, 0o600); err != nil {
+					rawDB.Close()
+					return nil, fmt.Errorf("database %s is readable by other users and its permissions cannot be restricted: %w", p, err)
+				}
 			}
 		}
 	}

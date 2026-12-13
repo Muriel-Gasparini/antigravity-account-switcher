@@ -120,6 +120,19 @@ BEGIN
 END;
 `,
 	},
+	{
+		Version:     3,
+		Description: "token_metrics_skip_deleted_accounts",
+		// Without the foreign key, a usage write that lands after its account was deleted would bring the
+		// account's metrics back. Drop such rows; only the known non-account source ('aistudio') is exempt.
+		SQL: `
+CREATE TRIGGER IF NOT EXISTS trg_token_metrics_known_source BEFORE INSERT ON token_metrics
+WHEN NEW.account_id <> 'aistudio' AND NOT EXISTS (SELECT 1 FROM accounts WHERE id = NEW.account_id)
+BEGIN
+    SELECT RAISE(IGNORE);
+END;
+`,
+	},
 }
 
 // Migrate applies all pending schema migrations to the database.

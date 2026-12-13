@@ -54,22 +54,49 @@ const (
 // WithAccountPriority orders account selection: listed e-mails first (in the given order), every other
 // account afterwards (least recently used first).
 func WithAccountPriority(emails []string) FailoverOption {
-	return func(f *FailoverEngine) {
-		f.priority = make(map[string]int, len(emails))
-		for i, e := range emails {
-			if e = strings.ToLower(strings.TrimSpace(e)); e != "" {
-				if _, dup := f.priority[e]; !dup {
-					f.priority[e] = i
-				}
+	return func(f *FailoverEngine) { f.priority.Store(priorityMap(emails)) }
+}
+
+func priorityMap(emails []string) *map[string]int {
+	m := make(map[string]int, len(emails))
+	for i, e := range emails {
+		if e = strings.ToLower(strings.TrimSpace(e)); e != "" {
+			if _, dup := m[e]; !dup {
+				m[e] = i
 			}
 		}
 	}
+	return &m
+}
+
+func (f *FailoverEngine) priorities() map[string]int {
+	if p := f.priority.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (f *FailoverEngine) continueModels() []string {
+	if p := f.continueWith.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// SetRouting hot-swaps account priority, continue_with and force_primary (as saved from the dashboard), so
+// the next request routes by what the API just reported.
+func (f *FailoverEngine) SetRouting(accountPriority, continueWith []string, forcePrimary bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.priority.Store(priorityMap(accountPriority))
+	f.continueWith.Store(cleanModels(continueWith))
+	f.forcePrimaryDisabled = !forcePrimary
 }
 
 // routingEnabledLocked reports whether priority / family-aware routing is active. It is opt-in
 // (account_priority or fallback_rules configured) so legacy single-pool setups behave as before.
 func (f *FailoverEngine) routingEnabledLocked() bool {
-	return len(f.priority) > 0 || len(f.rules) > 0
+	return len(f.priorities()) > 0 || len(f.rules) > 0
 }
 
 func (f *FailoverEngine) routingEnabled() bool {
@@ -271,10 +298,11 @@ func (f *FailoverEngine) explainNoAccount(ctx context.Context, accounts []*domai
 }
 
 func (f *FailoverEngine) priorityOf(a *domain.Account) int {
-	if idx, ok := f.priority[strings.ToLower(a.Email)]; ok {
+	prio := f.priorities()
+	if idx, ok := prio[strings.ToLower(a.Email)]; ok {
 		return idx
 	}
-	return len(f.priority) + 1
+	return len(prio) + 1
 }
 
 // sortByPriority orders accounts: configured priority first, then least recently updated.
@@ -751,15 +779,17 @@ func (f *FailoverEngine) CatalogAccount(ctx context.Context, active *domain.Acco
 // served by any account, the request continues with the first model of this list that some account can
 // serve, instead of failing with 429.
 func WithContinueWith(models []string) FailoverOption {
-	return func(f *FailoverEngine) {
-		var out []string
-		for _, m := range models {
-			if m = strings.TrimSpace(m); m != "" {
-				out = append(out, m)
-			}
+	return func(f *FailoverEngine) { f.continueWith.Store(cleanModels(models)) }
+}
+
+func cleanModels(models []string) *[]string {
+	var out []string
+	for _, m := range models {
+		if m = strings.TrimSpace(m); m != "" {
+			out = append(out, m)
 		}
-		f.continueWith = out
 	}
+	return &out
 }
 
 // continuationTargets builds the ordered fallback list: the rule's chain (or an explicit chain remainder),
@@ -779,7 +809,7 @@ func (f *FailoverEngine) continuationTargets(rule *fallbackRule, chain []string,
 	}
 	seen := map[string]bool{}
 	var out []string
-	for _, list := range [][]string{chain, f.continueWith} {
+	for _, list := range [][]string{chain, f.continueModels()} {
 		for _, m := range list {
 			lm := strings.ToLower(NormalizeModelName(m))
 			if lm == "" || seen[lm] || skip[lm] || skip[f.routeKeyNoLock(lm)] {

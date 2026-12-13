@@ -687,8 +687,11 @@ func (a *APIHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
 	a.cfgMu.Lock()
 	// Always start from the config as it is on disk right now, so saving from the dashboard never wipes
 	// edits made to config.json (rules, priority, peer sync...) after this process started.
+	// Without a config.json the running settings (flags, environment) are the truth: LoadDiskConfig would
+	// return bare defaults and drop them.
 	var currentCfg *config.Config
-	if disk, err := config.LoadDiskConfig(); err == nil && disk != nil {
+	_, statErr := os.Stat(config.ConfigFilePath())
+	if disk, err := config.LoadDiskConfig(); statErr == nil && err == nil && disk != nil {
 		currentCfg = disk
 	} else if a.appConfig != nil {
 		currentCfg = a.appConfig
@@ -756,6 +759,11 @@ func (a *APIHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
 		)
 		if ruleSetter, ok := a.fallbackConfigSetter.(interface{ SetFallbackRules([]config.FallbackRule) }); ok && req.FallbackRules != nil {
 			ruleSetter.SetFallbackRules(currentCfg.FallbackRules)
+		}
+		if routing, ok := a.fallbackConfigSetter.(interface {
+			SetRouting(accountPriority, continueWith []string, forcePrimary bool)
+		}); ok && (req.AccountPriority != nil || req.ContinueWith != nil || req.ForcePrimary != nil) {
+			routing.SetRouting(currentCfg.AccountPriority, currentCfg.ContinueWith, currentCfg.ForcePrimaryEnabled())
 		}
 	}
 

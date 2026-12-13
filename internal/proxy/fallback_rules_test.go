@@ -682,3 +682,19 @@ func TestSharedMarks_StaleCopyCannotUndoShortening(t *testing.T) {
 		t.Fatalf("a new exhaustion after the shortening must be accepted, got until %v", got)
 	}
 }
+
+func TestSetRouting_HotSwapsPriorityAndForcePrimary(t *testing.T) {
+	ctx := context.Background()
+	repo := pool()
+	engine := newRulesEngine(repo)
+	if acc, _ := engine.PickAccount(ctx, get(repo, "s1"), "claude-opus-5-5-high"); acc.ID != "u" {
+		t.Fatalf("u is first by priority, got %s", acc.ID)
+	}
+	engine.SetRouting([]string{"h2@x", "u@x"}, nil, false)
+	if acc, _ := engine.PickAccount(ctx, get(repo, "s1"), "claude-opus-5-5-high"); acc.ID != "h2" {
+		t.Fatalf("new priority must apply at once, got %s", acc.ID)
+	}
+	if engine.shouldForcePrimary("gemini-2.5-flash") {
+		t.Fatal("force_primary=false must apply at once")
+	}
+}

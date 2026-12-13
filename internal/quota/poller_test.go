@@ -666,3 +666,31 @@ func TestPoller_DisabledAccounts_Skipped(t *testing.T) {
 		t.Error("expected disabled account to be skipped, but server was called")
 	}
 }
+
+// A 403 from the quota API yields made-up consumer buckets; they must not count as proof that a broken
+// login works again.
+func TestPoller_SyntheticBucketsDoNotRecoverErrorAccount(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"code":403,"status":"PERMISSION_DENIED"}}`, http.StatusForbidden)
+	}))
+	defer server.Close()
+
+	_, accRepo, quotaRepo := setupTestStore(t)
+	ctx := context.Background()
+	acc := &domain.Account{
+		ID: "acc-err", Email: "err@example.com", AccessToken: "token-err",
+		TokenExpiry: time.Now().Add(time.Hour), Status: domain.AccountStatusError,
+	}
+	if err := accRepo.Create(ctx, acc); err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewPoller(accRepo, quotaRepo, WithBaseURL(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = p.PollAccount(ctx, acc.ID)
+	got, _ := accRepo.GetByID(ctx, acc.ID)
+	if got.Status != domain.AccountStatusError {
+		t.Fatalf("a 403 answer must not recover an error account, got %s", got.Status)
+	}
+}

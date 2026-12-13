@@ -1000,3 +1000,62 @@ func TestServer_ForwardProxyURLHostRouting(t *testing.T) {
 		t.Fatalf("expected forward proxy GET with URL.Host to route to proxyHandler, called=%t code=%d", proxyCalled, rec.Code)
 	}
 }
+
+type routingSetter struct {
+	mockFallbackSetter
+	priority, cont []string
+	force          bool
+	routed         int
+}
+
+func (r *routingSetter) SetRouting(p, c []string, force bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.priority, r.cont, r.force = p, c, force
+	r.routed++
+}
+
+func TestServer_ConfigWithoutFileKeepsRunningSettings(t *testing.T) {
+	_, accRepo, quotaRepo, _, metricsSvc, broadcaster, eventRepo := setupTestWeb(t)
+	started := &config.Config{Port: 8080, ModelPrimary: "gemini-2.5-flash", ModelSecondary: "gemini-2.5-pro"}
+	server, err := NewServer(accRepo, quotaRepo, metricsSvc, broadcaster, eventRepo, nil, WithConfig(started))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+	resp, err := http.Post(ts.URL+"/api/config", "application/json", strings.NewReader(`{"model_secondary":"gemini-3-flash"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/config: %v %v", err, resp)
+	}
+	var got ConfigResponse
+	_ = json.NewDecoder(resp.Body).Decode(&got)
+	resp.Body.Close()
+	if got.ModelPrimary != "gemini-2.5-flash" || got.ModelSecondary != "gemini-3-flash" {
+		t.Fatalf("with no config.json the running primary must be kept, got %+v", got)
+	}
+}
+
+func TestServer_ConfigAppliesRoutingFieldsToEngine(t *testing.T) {
+	_, accRepo, quotaRepo, _, metricsSvc, broadcaster, eventRepo := setupTestWeb(t)
+	setter := &routingSetter{}
+	server, err := NewServer(accRepo, quotaRepo, metricsSvc, broadcaster, eventRepo, nil,
+		WithConfig(&config.Config{Port: 8080, ModelPrimary: "gemini-2.5-pro", ModelSecondary: "gemini-2.5-flash"}),
+		WithFallbackConfigSetter(setter))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+	body := `{"account_priority":["a@x","b@x"],"continue_with":["claude-sonnet-5-5-high"],"force_primary":false}`
+	resp, err := http.Post(ts.URL+"/api/config", "application/json", strings.NewReader(body))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/config: %v %v", err, resp)
+	}
+	resp.Body.Close()
+	setter.mu.Lock()
+	defer setter.mu.Unlock()
+	if setter.routed != 1 || len(setter.priority) != 2 || len(setter.cont) != 1 || setter.force {
+		t.Fatalf("routing fields must reach the engine, got %+v", setter)
+	}
+}
