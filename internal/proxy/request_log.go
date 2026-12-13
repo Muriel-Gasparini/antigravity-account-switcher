@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"log"
 	"net/http"
 	"os"
@@ -66,6 +67,8 @@ func (k ExhaustionKind) String() string {
 		return "capacity"
 	case KindUnavailable:
 		return "unavailable"
+	case KindNeedsVerification:
+		return "needs-verification"
 	default:
 		return "quota"
 	}
@@ -102,4 +105,59 @@ func (t *requestTrace) log(status int) {
 	}
 	log.Printf("proxy %s model=%s account=%s status=%d attempts=%d dur=%s%s",
 		target, model, t.account, status, t.attempts, time.Since(t.start).Round(time.Millisecond), retried)
+}
+
+// upstreamErrorMessage extracts Google's error message from an error body for logs (shortened).
+func upstreamErrorMessage(body []byte) string {
+	var env struct {
+		Error struct {
+			Status  string `json:"status"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	msg := ""
+	if err := json.Unmarshal(body, &env); err == nil && env.Error.Message != "" {
+		msg = env.Error.Status + " " + env.Error.Message
+	} else {
+		msg = string(body)
+	}
+	msg = strings.Join(strings.Fields(msg), " ")
+	if len(msg) > 300 {
+		msg = msg[:300] + "..."
+	}
+	return msg
+}
+
+// logUpstreamError logs a non-quota upstream error so failed fallbacks can be diagnosed.
+func logUpstreamError(status int, model, email string, body []byte) {
+	log.Printf("upstream %d model=%s account=%s: %s", status, model, email, upstreamErrorMessage(body))
+}
+
+// logBodyTooLarge records a request rejected for its size, so the cap can be tuned.
+func logBodyTooLarge(path string, contentLength, limit int64) {
+	log.Printf("proxy %s rejected: request body larger than %d MB (Content-Length %d)", path, limit>>20, contentLength)
+}
+
+// thinkingConfigSummary returns the request's generationConfig.thinkingConfig as compact JSON (or "-").
+func thinkingConfigSummary(doc map[string]any) string {
+	req, ok := ResolveRequestMap(doc)
+	if !ok {
+		return "-"
+	}
+	genCfg, ok := GetGenerationConfig(req)
+	if !ok {
+		return "-"
+	}
+	b, err := json.Marshal(genCfg["thinkingConfig"])
+	if err != nil {
+		return "?"
+	}
+	return string(b)
+}
+
+func logThinkingRewrite(from, to, before, after string) {
+	if from == to {
+		return
+	}
+	log.Printf("rewrite %s->%s thinkingConfig %s => %s", from, to, before, after)
 }

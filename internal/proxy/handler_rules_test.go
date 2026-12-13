@@ -71,6 +71,11 @@ type routedEnv struct {
 
 func newRoutedEnv(t *testing.T, decide func(token, path string) (int, string), accounts []*domain.Account, opts ...FailoverOption) *routedEnv {
 	t.Helper()
+	return newRoutedEnvWith(t, decide, accounts, nil, opts...)
+}
+
+func newRoutedEnvWith(t *testing.T, decide func(token, path string) (int, string), accounts []*domain.Account, hopts []Option, opts ...FailoverOption) *routedEnv {
+	t.Helper()
 	up := newFakeUpstream(t, decide)
 	db, err := sqlite.Open(filepath.Join(t.TempDir(), "routed.db"))
 	if err != nil {
@@ -103,7 +108,7 @@ func newRoutedEnv(t *testing.T, decide func(token, path string) (int, string), a
 	engine := NewFailoverEngine(accRepo, bc, eventRepo, append(base, opts...)...)
 	engine.prefetchPoolAvailability(context.Background())
 
-	handler, err := NewProxyHandler(accRepo, WithTargetURL(up.URL), WithEventBroadcaster(bc), WithEventRepository(eventRepo), WithFailoverEngine(engine))
+	handler, err := NewProxyHandler(accRepo, append([]Option{WithTargetURL(up.URL), WithEventBroadcaster(bc), WithEventRepository(eventRepo), WithFailoverEngine(engine)}, hopts...)...)
 	if err != nil {
 		t.Fatalf("handler: %v", err)
 	}
@@ -422,5 +427,63 @@ func TestE2E_FailoverBudgetStopsEndlessChains(t *testing.T) {
 	}
 	if n := len(env.upstream.snapshot()); n > 3 {
 		t.Fatalf("budget must cap attempts, got %d upstream calls", n)
+	}
+}
+
+const verifyBody = `{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED"}]}}`
+
+func TestE2E_VerificationRequired403SkipsTheWholeAccount(t *testing.T) {
+	env := newRoutedEnv(t, func(token, path string) (int, string) {
+		if token == "heavy-u" {
+			return 403, verifyBody
+		}
+		return 200, ""
+	}, standardAccounts())
+
+	if code := gen(t, env.server.URL, "gemini-4-hydrogen-high"); code != 200 {
+		t.Fatalf("the user must not see the verification 403, got %d", code)
+	}
+	calls := env.upstream.snapshot()
+	if len(calls) != 2 || calls[0].Token != "heavy-u" || calls[1].Token != "heavy-1" {
+		t.Fatalf("expected u (403) then h1, got %+v", calls)
+	}
+	// Every model now skips u, including ones it never failed on.
+	if code := gen(t, env.server.URL, "gemini-4-neon-high"); code != 200 {
+		t.Fatalf("neon: %d", code)
+	}
+	if code := gen(t, env.server.URL, "claude-sonnet-5-5-medium"); code != 200 {
+		t.Fatalf("claude: %d", code)
+	}
+	for _, c := range env.upstream.snapshot()[2:] {
+		if c.Token == "heavy-u" {
+			t.Fatalf("account needing verification was used again: %+v", env.upstream.snapshot())
+		}
+	}
+}
+
+func TestE2E_Other403IsForwardedUntouched(t *testing.T) {
+	env := newRoutedEnv(t, func(token, path string) (int, string) {
+		return 403, `{"error":{"code":403,"message":"forbidden","status":"PERMISSION_DENIED"}}`
+	}, standardAccounts())
+	if code := gen(t, env.server.URL, "gemini-4-hydrogen-high"); code != 403 {
+		t.Fatalf("expected the 403 to pass through, got %d", code)
+	}
+	if n := len(env.upstream.snapshot()); n != 1 {
+		t.Fatalf("a plain 403 must not rotate accounts, got %d calls", n)
+	}
+}
+
+func TestE2E_PoolWideNotFoundIsReportedAsQuota(t *testing.T) {
+	notFound := `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}`
+	env := newRoutedEnv(t, func(token, path string) (int, string) {
+		if strings.Contains(path, "claude-opus") {
+			return 404, notFound // no account can serve Opus any more
+		}
+		return 429, quotaBody // and nothing else has quota either
+	}, standardAccounts())
+	code, body := post(t, env.server.URL, "/v1internal/models/claude-opus-5-5-high:streamGenerateContent?alt=sse",
+		`{"model":"claude-opus-5-5-high","contents":[{"parts":[{"text":"hi"}]}]}`)
+	if code != 429 || !strings.Contains(body, "RESOURCE_EXHAUSTED") {
+		t.Fatalf("expected a 429 RESOURCE_EXHAUSTED when the whole pool is out, got %d %s", code, body)
 	}
 }

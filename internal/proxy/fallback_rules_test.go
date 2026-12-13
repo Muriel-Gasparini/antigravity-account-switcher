@@ -21,7 +21,7 @@ func rulesLister(ctx context.Context, token string) ([]*domain.ModelInfo, error)
 	switch {
 	case len(token) >= 5 && token[:5] == "heavy":
 		return []*domain.ModelInfo{
-			{ID: "claude-sonnet-5-5-medium"}, {ID: "claude-opus-5-5-medium"}, {ID: "claude-opus-5-5-high"},
+			{ID: "claude-sonnet-5-5-medium"}, {ID: "claude-sonnet-5-5-high"}, {ID: "claude-opus-5-5-medium"}, {ID: "claude-opus-5-5-high"},
 			{ID: "gemini-4-hydrogen-high"},
 		}, nil
 	case len(token) >= 5 && token[:5] == "swarm":

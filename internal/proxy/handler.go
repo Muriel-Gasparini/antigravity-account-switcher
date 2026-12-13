@@ -518,6 +518,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	buffered, err := NewBufferedRequestWithLimit(r, h.cfg.MaxBodyBytes)
 	if err != nil {
 		if errors.Is(err, ErrRequestBodyTooLarge) {
+			logBodyTooLarge(r.URL.Path, r.ContentLength, h.cfg.MaxBodyBytes)
 			w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			_, _ = w.Write([]byte(`{"error":{"code":413,"message":"request body exceeds maximum allowed size","status":"INVALID_ARGUMENT"}}`))
@@ -800,6 +801,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				isExhausted = true
 			} else if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound {
 				bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+				logUpstreamError(resp.StatusCode, currentModel, currentAcc.Email, bodyBytes)
 				isThoughtSigErr := bytes.Contains(bodyBytes, []byte("Corrupted thought signature")) ||
 					bytes.Contains(bodyBytes, []byte("thought_signature")) ||
 					bytes.Contains(bodyBytes, []byte("thoughtSignature")) ||
@@ -839,6 +841,11 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 				if IsExhaustionResponse(resp.StatusCode, bodyBytes) {
 					isExhausted = true
+				} else if h.failoverEngine != nil && h.failoverEngine.routingEnabled() && IsVerificationRequired(resp.StatusCode, bodyBytes) {
+					// This pool account needs a Google verification: use another account instead of
+					// showing the user a prompt for an account they are not signed in with.
+					isExhausted = true
+					exhaustKind = KindNeedsVerification
 				} else {
 					// Non-quota 403 Forbidden passthrough: stream prefix + rest of body without truncating
 					defer resp.Body.Close()
@@ -888,6 +895,15 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if h.failoverEngine != nil {
 					action, targetModel, nextAcc, failoverErr := h.failoverEngine.HandleExhaustionKind(ctx, currentAcc, currentModel, exhaustKind)
 					if failoverErr != nil || nextAcc == nil {
+						if exhaustKind == KindUnavailable && h.failoverEngine.routingEnabled() {
+							// The pool ran out and the last try was on an account that does not offer the model
+							// at all. Google's "entity not found" would read as a broken model, so report what
+							// actually happened: every account that offers it is out of quota.
+							_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512*1024))
+							_ = resp.Body.Close()
+							writePoolExhausted(w, currentModel)
+							return
+						}
 						// Entire account pool is exhausted! Forward upstream 429 response verbatim
 						forwardTerminal()
 						return

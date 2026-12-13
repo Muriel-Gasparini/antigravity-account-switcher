@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -57,6 +58,16 @@ func IsExhaustionResponse(statusCode int, body []byte) bool {
 			bytes.Contains(body, []byte("QuotaFailure"))
 	}
 	return false
+}
+
+// IsVerificationRequired reports whether a 403 says the Google account must be verified before it can be
+// used (Antigravity shows a "Verify your account" prompt for it).
+func IsVerificationRequired(statusCode int, body []byte) bool {
+	if statusCode != http.StatusForbidden || len(body) == 0 {
+		return false
+	}
+	return bytes.Contains(body, []byte("VALIDATION_REQUIRED")) ||
+		bytes.Contains(bytes.ToLower(body), []byte("verify your account"))
 }
 
 // cachedQuotaBucket represents a normalized in-memory quota bucket snapshot.
@@ -1208,4 +1219,14 @@ func buildCachedBuckets(dbBuckets []*domain.QuotaBucket) []cachedQuotaBucket {
 		})
 	}
 	return cached
+}
+
+// writePoolExhausted answers a generation request that no pool account can serve with a 429
+// RESOURCE_EXHAUSTED, the error the IDE shows as "quota reached" rather than a missing model.
+func writePoolExhausted(w http.ResponseWriter, model string) {
+	msg := fmt.Sprintf("No account in the pool can serve %s right now: it is out of quota (or needs verification) on every account that offers it. Try again later or pick another model.", model)
+	body, _ := json.Marshal(map[string]any{"error": map[string]any{"code": http.StatusTooManyRequests, "message": msg, "status": "RESOURCE_EXHAUSTED"}})
+	w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = w.Write(body)
 }

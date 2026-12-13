@@ -29,7 +29,17 @@ const (
 	KindCapacity
 	// KindUnavailable is a 404 NOT_FOUND for a generation request: the account is not entitled to that model.
 	KindUnavailable
+	// KindNeedsVerification is a 403 asking the user to verify the Google account (VALIDATION_REQUIRED):
+	// the whole account is unusable until someone completes the verification in a browser.
+	KindNeedsVerification
 )
+
+// verificationKey blocks every model on an account that Google wants verified.
+const verificationKey = "acct:verify"
+
+// verificationHold is how long such an account is skipped before it is tried again (it may have been
+// verified in the meantime).
+const verificationHold = 6 * time.Hour
 
 // unavailableHold is how long an account that answered 404 for a model is skipped for that model.
 const unavailableHold = 30 * time.Minute
@@ -168,6 +178,9 @@ func (f *FailoverEngine) ineligibleReason(ctx context.Context, a *domain.Account
 	}
 	if a.Status == domain.AccountStatusDisabled || a.Status == domain.AccountStatusError {
 		return "status-" + string(a.Status)
+	}
+	if f.marked(a.ID, verificationKey) {
+		return "needs-google-verification"
 	}
 	if cat == CategoryUnknown {
 		return ""
@@ -366,6 +379,9 @@ func (f *FailoverEngine) handleRoutedExhaustionLocked(
 	var markKey string
 	var markUntil time.Time
 	switch {
+	case kind == KindNeedsVerification:
+		markKey, markUntil = verificationKey, time.Now().Add(verificationHold)
+		log.Printf("route: %s needs Google account verification; skipping it for %s (verify it in a browser signed in as that account)", acc.Email, verificationHold)
 	case kind == KindUnavailable:
 		hold := unavailableHold
 		if f.notFoundStorm(acc.ID, modelK) {
@@ -395,6 +411,18 @@ func (f *FailoverEngine) handleRoutedExhaustionLocked(
 	if rule != nil || cat == CategoryGemini {
 		// 1. Same model on the next preferred account.
 		if next := f.bestEligible(ctx, accounts, cat, acc.ID, "", modelK); next != nil {
+			if orig := originalModelFrom(ctx); orig != "" && !strings.EqualFold(NormalizeModelName(orig), NormalizeModelName(failedModel)) {
+				// failedModel is already a fallback target: keep it on the next account instead of
+				// restarting from the original model, which has already failed.
+				*events = append(*events, &domain.ProxyEvent{
+					Type:      domain.EventTypeModelFallback,
+					AccountID: next.ID,
+					Message:   fmt.Sprintf("%s unavailable on %s; continuing on %s", failedModel, acc.Email, next.Email),
+					Details:   map[string]any{"failed_model": failedModel, "target_model": failedModel, "served_by": next.ID, "mode": "fallback_account_retry", "reason": kindName(kind)},
+					Timestamp: time.Now().UTC(),
+				})
+				return ActionFallbackSecondary, failedModel, next, nil, true
+			}
 			f.setActive(ctx, next.ID)
 			*events = append(*events, &domain.ProxyEvent{
 				Type:      domain.EventTypeAccountSwitched,
@@ -408,7 +436,14 @@ func (f *FailoverEngine) handleRoutedExhaustionLocked(
 		// 2. Nobody can serve the model any more: walk the rule's chain, then continue with any model from
 		//    continue_with that some account can serve.
 		if f.fallbackSecondaryEnabled {
-			if cand, tgt := f.firstServableTargetLocked(ctx, accounts, f.continuationTargets(rule, nil, failedModel, originalModelFrom(ctx)), ""); cand != nil {
+			// A fallback target that fails continues along the ORIGINAL model's chain (carbon -> neon -> Opus),
+			// not along the target's own rule (neon -> hydrogen), so a chain never wanders below what its
+			// rule allows.
+			targetsRule, chain := rule, []string(nil)
+			if origRule := f.ruleForLocked(originalModelFrom(ctx)); origRule != nil && origRule != rule && inChain(origRule.targets, failedModel) {
+				targetsRule, chain = nil, chainAfter(origRule.targets, failedModel)
+			}
+			if cand, tgt := f.firstServableTargetLocked(ctx, accounts, f.continuationTargets(targetsRule, chain, failedModel, originalModelFrom(ctx)), ""); cand != nil {
 				*events = append(*events, &domain.ProxyEvent{
 					Type:      domain.EventTypeModelFallback,
 					AccountID: cand.ID,
@@ -499,6 +534,17 @@ func (f *FailoverEngine) firstServableTargetWithKeys(ctx context.Context, accoun
 }
 
 // chainAfter returns the targets that follow model in chain (nil when model is not in it).
+// inChain reports whether model is one of the chain's targets.
+func inChain(chain []string, model string) bool {
+	m := strings.ToLower(NormalizeModelName(model))
+	for _, t := range chain {
+		if strings.EqualFold(t, m) {
+			return true
+		}
+	}
+	return false
+}
+
 func chainAfter(chain []string, model string) []string {
 	m := strings.ToLower(NormalizeModelName(model))
 	for i, t := range chain {
@@ -528,6 +574,8 @@ func kindName(k ExhaustionKind) string {
 		return "capacity_503"
 	case KindUnavailable:
 		return "not_found_404"
+	case KindNeedsVerification:
+		return "verification_required_403"
 	}
 	return "quota_429"
 }
@@ -616,7 +664,7 @@ func (f *FailoverEngine) ImportMarks(ctx context.Context, marks []SharedMark) in
 	}
 	for _, m := range marks {
 		id, ok := idByEmail[strings.ToLower(strings.TrimSpace(m.Email))]
-		if !ok || !now.Before(m.Until) || !(strings.HasPrefix(m.Key, "cat:") || strings.HasPrefix(m.Key, "model:")) {
+		if !ok || !now.Before(m.Until) || !(strings.HasPrefix(m.Key, "cat:") || strings.HasPrefix(m.Key, "model:") || m.Key == verificationKey) {
 			continue
 		}
 		until := m.Until
@@ -797,4 +845,16 @@ func (f *FailoverEngine) invalidateAccounts() {
 func (f *FailoverEngine) setActive(ctx context.Context, id string) {
 	_ = f.accountRepo.SetActive(ctx, id)
 	f.invalidateAccounts()
+}
+
+// ServeChain returns every model a request for orig may be served by, in order: orig itself, then its rule
+// chain and continue_with.
+func (f *FailoverEngine) ServeChain(orig string) []string {
+	if f == nil || orig == "" {
+		return nil
+	}
+	f.mu.RLock()
+	rule := f.ruleForLocked(orig)
+	f.mu.RUnlock()
+	return append([]string{orig}, f.continuationTargets(rule, nil, orig)...)
 }
