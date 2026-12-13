@@ -421,7 +421,15 @@ func RewriteModelInBody(body []byte, targetModel string) ([]byte, error) {
 			if _, ok := GetRequestMap(doc); ok {
 				targetCat := CategorizeModel(cleanTarget)
 				adapter := GetPayloadAdapter(targetCat)
-				if changed, err := adapter.Adapt(doc, cleanTarget); err == nil && changed {
+				before := thinkingConfigSummary(doc)
+				changed, err := adapter.Adapt(doc, cleanTarget)
+				if err == nil && targetCat == CategoryGemini && CategorizeModel(NormalizeModelName(string(oldModel))) == CategoryClaudeGPT {
+					if NormalizeGeminiThinking(doc) {
+						changed = true
+					}
+				}
+				if err == nil && changed {
+					logThinkingRewrite(NormalizeModelName(string(oldModel)), cleanTarget, before, thinkingConfigSummary(doc))
 					if remarshaled, err := json.Marshal(doc); err == nil {
 						newBody = remarshaled
 					}
@@ -611,13 +619,26 @@ func SanitizeGeminiSignatures(body []byte) ([]byte, error) {
 		if isThought, _ := part["thought"].(bool); isThought {
 			return false, true
 		}
+		modified = false
+		if _, snake := part["thought_signature"]; snake {
+			delete(part, "thought_signature")
+			modified = true
+		}
 		if _, hasFunc := part["functionCall"]; hasFunc {
+			// Function calls must carry a signature: use the documented "skip validation" value.
 			if sig, _ := part["thoughtSignature"].(string); sig != "skip_thought_signature_validator" {
 				part["thoughtSignature"] = "skip_thought_signature_validator"
-				return true, true
+				modified = true
 			}
+			return true, modified
 		}
-		return true, false
+		// Text and other parts may carry signatures from another model or account (e.g. after a fallback);
+		// Google rejects those as "Corrupted thought signature", and they are optional, so drop them.
+		if _, has := part["thoughtSignature"]; has {
+			delete(part, "thoughtSignature")
+			modified = true
+		}
+		return true, modified
 	})
 
 	if !changed {

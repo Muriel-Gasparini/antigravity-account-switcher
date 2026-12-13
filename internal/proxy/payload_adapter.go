@@ -168,3 +168,34 @@ func GetPayloadAdapter(category ModelCategory) PayloadAdapter {
 func GetPayloadAdapterForModel(model string) PayloadAdapter {
 	return GetPayloadAdapter(CategorizeModel(model))
 }
+
+// geminiThinkingConfig is the thinking setup Antigravity itself sends for Gemini models:
+// thoughts returned as separate parts, with a dynamic budget.
+func geminiThinkingConfig() map[string]any {
+	return map[string]any{"includeThoughts": true, "thinkingBudget": -1}
+}
+
+// NormalizeGeminiThinking replaces the thinkingConfig of a request that was built for a Claude/GPT model
+// and is being sent to a Gemini model. Claude-style settings leave Gemini with thinking switched off, and
+// the model then writes its reasoning into the visible answer. Reports whether anything changed.
+func NormalizeGeminiThinking(doc map[string]any) bool {
+	req, ok := ResolveRequestMap(doc)
+	if !ok {
+		return false
+	}
+	genCfg, ok := GetGenerationConfig(req)
+	if !ok {
+		genCfg = map[string]any{}
+		req["generationConfig"] = genCfg
+	}
+	if cur, ok := genCfg["thinkingConfig"].(map[string]any); ok {
+		include, _ := cur["includeThoughts"].(bool)
+		budget, hasBudget := toFloat64(cur["thinkingBudget"])
+		_, hasLevel := cur["thinkingLevel"]
+		if include && hasBudget && budget == -1 && !hasLevel && len(cur) == 2 {
+			return false
+		}
+	}
+	genCfg["thinkingConfig"] = geminiThinkingConfig()
+	return true
+}

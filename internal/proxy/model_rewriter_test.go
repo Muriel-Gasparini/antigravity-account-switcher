@@ -1341,3 +1341,39 @@ func TestSanitizeGeminiSignatures(t *testing.T) {
 		t.Errorf("expected skip_thought_signature_validator, got %v", part["thoughtSignature"])
 	}
 }
+
+func TestSanitizeGeminiSignatures_DropsSignaturesOnTextParts(t *testing.T) {
+	rawPayload := `{
+		"model": "gemini-4-hydrogen-high",
+		"request": {
+			"contents": [
+				{"role": "user", "parts": [{"text": "Hello"}]},
+				{"role": "model", "parts": [
+					{"text": "Answer written by another model", "thoughtSignature": "sig-from-other-account"},
+					{"text": "Snake case too", "thought_signature": "sig2"},
+					{"functionCall": {"name": "run_command"}, "thoughtSignature": "skip_thought_signature_validator"}
+				]},
+				{"role": "user", "parts": [{"text": "Continue"}]}
+			]
+		}
+	}`
+
+	sanitized, err := proxy.SanitizeGeminiSignatures([]byte(rawPayload))
+	if err != nil {
+		t.Fatalf("SanitizeGeminiSignatures failed: %v", err)
+	}
+	if bytes.Contains(sanitized, []byte("sig-from-other-account")) || bytes.Contains(sanitized, []byte("sig2")) {
+		t.Fatalf("text-part signatures were kept: %s", sanitized)
+	}
+	if !bytes.Contains(sanitized, []byte(`"skip_thought_signature_validator"`)) {
+		t.Fatalf("function call signature was lost: %s", sanitized)
+	}
+	if !bytes.Contains(sanitized, []byte("Answer written by another model")) {
+		t.Fatalf("text content was lost: %s", sanitized)
+	}
+
+	again, err := proxy.SanitizeGeminiSignatures(sanitized)
+	if err != nil || !bytes.Equal(again, sanitized) {
+		t.Fatalf("second pass should be a no-op")
+	}
+}
