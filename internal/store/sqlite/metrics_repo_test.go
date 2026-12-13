@@ -240,3 +240,29 @@ func TestMetricsRepository_GetDailyHistoryInLocation(t *testing.T) {
 		t.Errorf("expected 700 tokens in UTC, got %d", lastItemUTC.TotalTokens)
 	}
 }
+
+func TestMetricsRepository_NonAccountSourceAndCascade(t *testing.T) {
+	_, accRepo, _, metricsRepo, _ := setupTestStore(t)
+	ctx := context.Background()
+	_ = accRepo.Create(ctx, &domain.Account{ID: "acc-c", Email: "c@example.com", RefreshToken: "rt"})
+
+	// Usage from a backend that is not a pool account (AI Studio keys) must be stored.
+	if err := metricsRepo.Record(ctx, &domain.TokenMetric{AccountID: "aistudio", PromptTokens: 7, CandidatesTokens: 3}); err != nil {
+		t.Fatalf("recording non-account usage failed: %v", err)
+	}
+	_ = metricsRepo.Record(ctx, &domain.TokenMetric{AccountID: "acc-c", PromptTokens: 5, CandidatesTokens: 5})
+	if s, _ := metricsRepo.GetSummary(ctx, "aistudio", "lifetime"); s.TotalTokens != 10 {
+		t.Fatalf("aistudio summary = %+v", s)
+	}
+
+	// Deleting an account still removes its usage.
+	if err := accRepo.Delete(ctx, "acc-c"); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := metricsRepo.GetSummary(ctx, "acc-c", "lifetime"); s.TotalRequests != 0 {
+		t.Fatalf("metrics of a deleted account kept: %+v", s)
+	}
+	if s, _ := metricsRepo.GetSummary(ctx, "aistudio", "lifetime"); s.TotalRequests != 1 {
+		t.Fatalf("aistudio metrics lost on account delete: %+v", s)
+	}
+}

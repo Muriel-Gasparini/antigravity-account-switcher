@@ -285,6 +285,9 @@ func Wrap(ctx context.Context, cmdArgs []string, opts ...Option) (int, error) {
 			proxy.WithFailoverEngine(failoverEngine),
 			proxy.WithTokenRefresher(tokenRefresher),
 		}
+		if a := appCfg.AIStudio; a != nil {
+			proxyOpts = append(proxyOpts, proxy.WithAIStudio(proxy.AIStudioFromConfig(a.Enabled, a.KeysFile, a.Models, a.BaseURL)))
+		}
 		if cfg.TargetURL != "" {
 			proxyOpts = append(proxyOpts, proxy.WithTargetURL(cfg.TargetURL))
 		}

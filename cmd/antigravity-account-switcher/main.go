@@ -227,6 +227,7 @@ func runServe(args []string) {
 				requested+" is unavailable on every account; continuing with "+served+".")
 		}),
 		proxy.WithTokenRefresher(tokenRefresher),
+		proxy.WithAIStudio(aiStudioFromConfig(cfg)),
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error initializing reverse proxy: %v\n", err)
@@ -1043,4 +1044,13 @@ func watchBrokenLogins(ctx context.Context, repo domain.AccountRepository, n *no
 		case <-t.C:
 		}
 	}
+}
+
+// aiStudioFromConfig builds the optional AI Studio backend (nil when not configured).
+func aiStudioFromConfig(cfg *config.Config) *proxy.AIStudio {
+	if cfg == nil || cfg.AIStudio == nil {
+		return nil
+	}
+	a := cfg.AIStudio
+	return proxy.AIStudioFromConfig(a.Enabled, a.KeysFile, a.Models, a.BaseURL)
 }

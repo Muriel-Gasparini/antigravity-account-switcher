@@ -55,6 +55,16 @@ type Config struct {
 	// ForcePrimary rewrites every request to model_primary before dispatch (legacy behaviour).
 	// nil means enabled. Set to false to honour the model chosen in the Antigravity UI.
 	ForcePrimary *bool `json:"force_primary,omitempty"`
+	// AIStudio serves Gemini models through Gemini API keys when no pool account can.
+	AIStudio *AIStudioConfig `json:"aistudio,omitempty"`
+}
+
+// AIStudioConfig configures the AI Studio (Gemini API key) backend.
+type AIStudioConfig struct {
+	Enabled  bool     `json:"enabled"`
+	KeysFile string   `json:"keys_file"`          // JSON list of {"name","key"}; keep it 0600
+	Models   []string `json:"models,omitempty"`   // AI Studio model IDs it may serve; default carbon, neon, hydrogen
+	BaseURL  string   `json:"base_url,omitempty"` // default https://generativelanguage.googleapis.com/v1beta
 }
 
 // PeerSyncConfig configures cross-machine sharing of exhaustion marks.

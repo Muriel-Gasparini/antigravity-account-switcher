@@ -56,6 +56,8 @@ type Config struct {
 	FailoverEngine    *FailoverEngine
 	// OnModelSwap is called when a request succeeded on a different model than the client asked for.
 	OnModelSwap func(requested, served string)
+	// AIStudio serves Gemini models through Gemini API keys once no pool account can (nil = disabled).
+	AIStudio *AIStudio
 	// FailoverBudget caps how long one request may keep failing over before the last upstream error is
 	// returned (each failed attempt can take seconds; endless chains make clients look "stuck").
 	FailoverBudget time.Duration
@@ -76,6 +78,11 @@ func WithModelSwapHook(fn func(requested, served string)) Option {
 
 // Option configures ProxyHandler behavior.
 type Option func(*Config)
+
+// WithAIStudio enables AI Studio (Gemini API keys) as the last stop for each Gemini model before a downgrade.
+func WithAIStudio(a *AIStudio) Option {
+	return func(c *Config) { c.AIStudio = a }
+}
 
 // WithTokenRefresher injects a TokenRefresher for proactive and reactive token renewal.
 func WithTokenRefresher(refresher TokenRefresher) Option {
@@ -576,6 +583,8 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	origPath := r.URL.Path
 	origQuery := r.URL.RawQuery
 	origBody := buffered.Bytes()
+	aiTried := map[string]bool{}
+	trace.requested = origModel
 
 	currentModel := origModel
 	currentPath := origPath
@@ -612,6 +621,11 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else if routeAcc, tgt := h.failoverEngine.PickAccount(ctx, currentAcc, origModel); routeAcc != nil {
 			currentAcc = routeAcc
 			if tgt != "" && origModel != "" {
+				// No pool account can serve the requested model: let AI Studio try it (and any Gemini model
+				// before tgt in the chain) before downgrading.
+				if h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, origModel, tgt)) {
+					return
+				}
 				buffered = h.rewriteRequestModel(r, buffered, tgt)
 				currentModel = tgt
 				currentPath = r.URL.Path
@@ -889,12 +903,20 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if h.failoverEngine != nil && h.cfg.FailoverBudget > 0 && time.Since(trace.start) > h.cfg.FailoverBudget {
 					// Out of time: still record what failed (so the next request avoids it), then answer now.
 					_, _, _, _ = h.failoverEngine.HandleExhaustionKind(ctx, currentAcc, currentModel, exhaustKind)
+					if h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, currentModel, "")) {
+						discardAndClose()
+						return
+					}
 					forwardTerminal()
 					return
 				}
 				if h.failoverEngine != nil {
 					action, targetModel, nextAcc, failoverErr := h.failoverEngine.HandleExhaustionKind(ctx, currentAcc, currentModel, exhaustKind)
 					if failoverErr != nil || nextAcc == nil {
+						if h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, currentModel, "")) {
+							discardAndClose()
+							return
+						}
 						if exhaustKind == KindUnavailable && h.failoverEngine.routingEnabled() {
 							// The pool ran out and the last try was on an account that does not offer the model
 							// at all. Google's "entity not found" would read as a broken model, so report what
@@ -912,6 +934,10 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					switch action {
 					case ActionFallbackSecondary:
 						discardAndClose()
+						if !strings.EqualFold(NormalizeModelName(targetModel), NormalizeModelName(currentModel)) &&
+							h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, currentModel, targetModel)) {
+							return
+						}
 						// Intra-account fallback: rewrite to secondary model on SAME account
 						currentModel = targetModel
 						currentPath = RewriteModelInPath(origPath, targetModel)
@@ -1029,6 +1055,9 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Max retries exceeded
+	if lastRespStatusCode > 0 && h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, currentModel, "")) {
+		return
+	}
 	if lastRespStatusCode > 0 {
 		if lastRespHeader != nil {
 			copyResponseHeaders(w.Header(), lastRespHeader)
@@ -1042,4 +1071,60 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Error(w, "maximum upstream retries exceeded", http.StatusServiceUnavailable)
+}
+
+// aiStudioSteps lists the models AI Studio may try for a request that asked for orig: the models of orig's
+// serve chain from `from` (inclusive) up to `to` (exclusive, "" = to the end) that AI Studio can serve.
+func (h *ProxyHandler) aiStudioSteps(orig, from, to string) []string {
+	if h.cfg.AIStudio == nil || h.failoverEngine == nil || orig == "" || from == "" {
+		return nil
+	}
+	chain := h.failoverEngine.ServeChain(orig)
+	start := -1
+	for i, m := range chain {
+		if strings.EqualFold(NormalizeModelName(m), NormalizeModelName(from)) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		chain, start = []string{from}, 0
+	}
+	var out []string
+	for _, m := range chain[start:] {
+		if to != "" && strings.EqualFold(NormalizeModelName(m), NormalizeModelName(to)) {
+			break
+		}
+		if h.cfg.AIStudio.Supports(m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// tryAIStudio serves the request through AI Studio with the first of models that works. Each model is tried at
+// most once per request. Returns true when the answer has been written.
+func (h *ProxyHandler) tryAIStudio(ctx context.Context, w http.ResponseWriter, path string, body []byte, trace *requestTrace, tried map[string]bool, models []string) bool {
+	if h.cfg.AIStudio == nil || len(models) == 0 || !strings.Contains(path, "enerateContent") {
+		return false
+	}
+	for _, m := range models {
+		key := strings.ToLower(NormalizeModelName(m))
+		if tried[key] {
+			continue
+		}
+		tried[key] = true
+		served, keyName, err := h.cfg.AIStudio.Serve(ctx, w, path, body, m, func(w http.ResponseWriter, stream io.Reader) {
+			_ = StreamAndInterceptSSE(ctx, w, stream, AIStudioAccountID, path, h.metricsRepo, h.eventBroadcaster)
+		})
+		if served {
+			trace.account = "aistudio:" + keyName
+			trace.model = m
+			return true
+		}
+		if err != nil {
+			return false
+		}
+	}
+	return false
 }
