@@ -100,6 +100,13 @@ The codebase adheres strictly to **Clean Architecture / Hexagonal Principles**:
    - State transitions (e.g. switching from primary to secondary model upon 429, predictive fallback on quota exhaustion, or quota restoration) must emit user-facing logs **strictly once per transition**.
    - Subsequent in-flight requests and streaming SSE chunks during the degraded state must proceed silently without repeating the transition banner, preserving clean terminal output and preventing log pollution.
 
+### Routing, Fallback Chains & AI Studio
+- `FailoverEngine` (`internal/proxy/priority.go`) picks the account per request: `account_priority` order, then eligibility (quota bucket, model block, Google verification state, paid-only rules). A Claude `429` blocks the whole Claude family on that account; a Gemini `429` blocks only that model.
+- `fallback_rules` chains are evaluated against the **originally requested** model (`WithOriginalModel` context). A failed fallback target is retried on the next account before stepping down; chain exhaustion answers `429`.
+- Claude-built requests rewritten to Gemini get `thinkingConfig {includeThoughts:true, thinkingBudget:-1}` (`NormalizeGeminiThinking`), otherwise Gemini writes its reasoning into the visible answer.
+- `internal/proxy/aistudio.go` adds Gemini API keys as a backend that runs after the pool and before any downgrade (`ProxyHandler.tryAIStudio`, hooked at pick, fallback and exhaustion). It translates v1internal bodies to the public API and wraps responses back as `{"response": ...}`. Keys live in a 0600 JSON file kept outside the repo; never log key values.
+- `token_metrics.account_id` is a source ID, not a foreign key (migration 2): pool account IDs plus `aistudio`. A trigger still deletes an account's metrics with the account.
+
 ---
 
 ## Tooling & Verification Commands

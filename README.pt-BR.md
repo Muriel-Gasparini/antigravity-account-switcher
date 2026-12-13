@@ -206,6 +206,40 @@ Ao alternar entre provedores de modelos (ex.: Claude <-> Gemini) ou em sessões 
 - Aplica sanitização transparente no payload (injetando `skip_thought_signature_validator` ou limpando blocos de HMAC incompatíveis) preservando todo o histórico de conversação do usuário.
 - Reenvia a requisição imediatamente em memória para o Google Cloud Code PA, garantindo que o agente continue pensando sem travar o editor ou interromper a sessão de código.
 
+### 4. Cadeias de Fallback & Prioridade de Contas
+`fallback_rules` definem, por modelo solicitado, o que tentar quando nenhuma conta do pool pode atendê-lo. As regras casam um trecho do ID do modelo; `target` é tentado primeiro, depois cada modelo em `then`. `paid_only` restringe a regra a contas pagas (Pro/Ultra).
+
+```json
+"account_priority": ["primary@example.com", "second@example.com"],
+"fallback_rules": [
+  {"match": "hydrogen", "target": "claude-sonnet-5-5-high"},
+  {"match": "neon",     "target": "gemini-4-hydrogen-high", "then": ["claude-sonnet-5-5-high"], "paid_only": true},
+  {"match": "carbon",   "target": "gemini-4-neon-high",     "then": ["claude-opus-5-5-high", "claude-sonnet-5-5-high"], "paid_only": true}
+]
+```
+
+- A requisição sempre permanece na sua cadeia original: se `carbon` cai para `neon` e `neon` também está esgotado, o próximo passo é o próximo alvo de `carbon`, não a regra de `neon`.
+- Um alvo de fallback que falha em uma conta é tentado novamente na próxima conta elegível antes de descer na cadeia.
+- Quando toda a cadeia se esgota, o proxy responde `429` (nunca um `404` enganoso).
+- `account_priority` ordena as contas (e-mails ou IDs); contas não listadas vêm depois, por idade.
+
+### 5. Backend AI Studio (Chaves da Gemini API)
+Chaves da Gemini API do Google AI Studio podem atender modelos Gemini quando todas as contas do pool se esgotam, **antes** de qualquer downgrade. Para cada modelo da cadeia a ordem é: contas do pool → AI Studio → próximo modelo.
+
+```json
+"aistudio": {
+  "enabled": true,
+  "keys_file": "~/.config/antigravity-account-switcher/aistudio-keys.json",
+  "models": ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
+}
+```
+
+- `keys_file` é uma lista JSON de objetos `{"name": "rótulo", "key": "AIza..."}`; mantenha com `chmod 600`. Os valores das chaves nunca são registrados em log, apenas os rótulos.
+- As requisições do Cloud Code são traduzidas para a API pública `generativelanguage`: campos internos são removidos, o raciocínio é definido pelo sufixo do modelo (`-high` → `thinkingLevel: high`), assinaturas de pensamento de outros backends são removidas e as respostas são reembaladas no envelope do Cloud Code.
+- As chaves são usadas em rodízio. Uma chave que retorna `429` fica pausada pelo `retryDelay` informado pelo Google; chaves inválidas ou bloqueadas por cobrança (`401/402/403`) ficam pausadas por 6 horas. Um `400` encerra o AI Studio para aquela requisição e a cadeia do pool continua.
+- O uso atendido pelo AI Studio é registrado nas métricas de tokens sob a origem `aistudio`.
+- Chaves do nível gratuito podem ter limite 0 para alguns modelos; verifique o nível do projeto no AI Studio.
+
 ---
 
 ## Referência de Configuração
