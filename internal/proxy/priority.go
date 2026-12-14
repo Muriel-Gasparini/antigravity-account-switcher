@@ -59,10 +59,12 @@ func WithAccountPriority(emails []string) FailoverOption {
 
 func priorityMap(emails []string) *map[string]int {
 	m := make(map[string]int, len(emails))
-	for i, e := range emails {
+	for _, e := range emails {
 		if e = strings.ToLower(strings.TrimSpace(e)); e != "" {
 			if _, dup := m[e]; !dup {
-				m[e] = i
+				// Consecutive positions: unlisted accounts rank at len(m)+1, so a gap left by a duplicate
+				// or empty entry must not push a listed account behind them.
+				m[e] = len(m)
 			}
 		}
 	}

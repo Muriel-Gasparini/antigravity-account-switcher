@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -209,6 +210,9 @@ func NewFailoverEngine(
 
 	for _, opt := range opts {
 		opt(f)
+	}
+	if len(f.continueModels()) > 0 && !f.routingEnabledLocked() {
+		log.Printf("config: continue_with is ignored until account_priority or fallback_rules is set (it only applies to routed requests)")
 	}
 	// Warm the entitlement cache in the background so the first routing decisions already know which
 	// accounts can serve which model families.

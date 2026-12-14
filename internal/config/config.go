@@ -43,6 +43,7 @@ type Config struct {
 	FallbackRules []FallbackRule `json:"fallback_rules,omitempty"`
 	// ContinueWith is the last-resort model list: when a request's model (and its fallback chain) cannot be
 	// served by any account, continue with the first of these models that some account can serve.
+	// It is part of priority routing, so it only applies once AccountPriority or FallbackRules is set.
 	ContinueWith []string `json:"continue_with,omitempty"`
 	// AccountPriority lists e-mails in the order accounts should be preferred. Unlisted accounts follow,
 	// least recently used first. Preferred accounts are returned to as soon as they have capacity again.

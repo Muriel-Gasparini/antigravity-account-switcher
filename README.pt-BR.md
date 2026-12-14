@@ -222,6 +222,7 @@ Ao alternar entre provedores de modelos (ex.: Claude <-> Gemini) ou em sessões 
 - Um alvo de fallback que falha em uma conta é tentado novamente na próxima conta elegível antes de descer na cadeia.
 - Quando toda a cadeia se esgota, o proxy responde `429` (nunca um `404` enganoso).
 - `account_priority` ordena as contas (e-mails ou IDs); contas não listadas vêm depois, por idade.
+- `continue_with` lista modelos de último recurso, tentados depois da cadeia de uma regra. Assim como as regras, só vale quando `account_priority` ou `fallback_rules` está definido.
 
 ### 5. Backend AI Studio (Chaves da Gemini API)
 Chaves da Gemini API do Google AI Studio podem atender modelos Gemini quando todas as contas do pool se esgotam, **antes** de qualquer downgrade. Para cada modelo da cadeia a ordem é: contas do pool → AI Studio → próximo modelo.

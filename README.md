@@ -222,6 +222,7 @@ When switching between model providers (e.g. Claude <-> Gemini) or continuing mu
 - A fallback target that fails on one account is retried on the next eligible account before moving down the chain.
 - When the whole chain is exhausted the proxy answers `429` (never a misleading `404`).
 - `account_priority` orders accounts (emails or IDs); accounts not listed come after, by age.
+- `continue_with` lists last-resort models tried after a rule's chain. Like the rules, it only applies once `account_priority` or `fallback_rules` is set.
 
 ### 5. AI Studio (Gemini API Keys) Backend
 Gemini API keys from Google AI Studio can serve Gemini models once every pool account is out, **before** any downgrade. For each model in a request's chain the order is: pool accounts → AI Studio → next model.

@@ -158,3 +158,25 @@ func TestRotation_PicksAccountForResentOriginalModel(t *testing.T) {
 		t.Fatalf("expected the Gemini-capable account s1 for the resent request, got next=%+v err=%v", next, err)
 	}
 }
+
+func TestGeminiQuotaOut_ExactIDDecidesAlone(t *testing.T) {
+	f := NewFailoverEngine(newMockAccountRepo(), nil, nil, WithModelAvailability(entitlementLister))
+	now := time.Now()
+	f.storeModelAvail("a", buildModelAvailEntry([]*domain.ModelInfo{
+		{ID: "gemini-4-hydrogen", QuotaExhaustedUntil: now.Add(time.Hour)},
+		{ID: "gemini-4-hydrogen-sonar"},
+	}, now))
+	if !f.geminiQuotaOut("a", "gemini-4-hydrogen") {
+		t.Fatal("the exact model is out; a sibling whose ID contains it must not make it look available")
+	}
+	if f.geminiQuotaOut("a", "gemini-4-hydrogen-sonar") {
+		t.Fatal("the sibling has quota")
+	}
+}
+
+func TestPriorityMap_ConsecutivePositions(t *testing.T) {
+	m := *priorityMap([]string{"a@x", "A@x", " ", "b@x"})
+	if m["a@x"] != 0 || m["b@x"] != 1 || len(m) != 2 {
+		t.Fatalf("duplicates and blanks must not leave gaps, got %v", m)
+	}
+}

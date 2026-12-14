@@ -624,6 +624,8 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			origPath, origQuery, origBody = currentPath, currentQuery, currentBody
 		}
 	}
+	// Set before any AI Studio shortcut below, so the swap notice compares against the forced primary.
+	trace.planned = origModel
 
 	// Priority / rule routing: pick the preferred account that can serve this model (returning to
 	// higher-priority accounts as soon as they have capacity) and apply an already-active fallback rule.
@@ -699,7 +701,6 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		maxAttempts = 0 // Pass-through doesn't rotate accounts
 	}
 
-	trace.planned = origModel
 	ctx = WithOriginalModel(ctx, origModel)
 	for attempt := 0; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {

@@ -274,6 +274,10 @@ func (f *FailoverEngine) geminiQuotaOut(accountID, modelK string) bool {
 	}
 	now := time.Now()
 	key := strings.ToLower(NormalizeModelName(modelK))
+	// An exact model ID decides on its own; substring matching is only for rule keys like "hydrogen".
+	if until, ok := e.geminiOutUntil[key]; ok && key != "" {
+		return now.Before(until)
+	}
 	matched, out := 0, 0
 	for id, until := range e.geminiOutUntil {
 		if key != "" && (id == key || strings.Contains(id, key)) {
