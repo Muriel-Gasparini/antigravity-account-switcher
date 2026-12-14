@@ -694,3 +694,34 @@ func TestPoller_SyntheticBucketsDoNotRecoverErrorAccount(t *testing.T) {
 		t.Fatalf("a 403 answer must not recover an error account, got %s", got.Status)
 	}
 }
+
+func TestPoller_ActiveErrorAccountWithLocalBucketsRecovers(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"groups":[{"displayName":"test","buckets":[{"bucketId":"gemini-pro","window":"DAILY","remainingFraction":0.9}]}]}`))
+	}))
+	defer server.Close()
+
+	_, accRepo, quotaRepo := setupTestStore(t)
+	ctx := context.Background()
+	acc := &domain.Account{
+		ID: "acc-active-err", Email: "active-err@example.com", AccessToken: "token-ok",
+		TokenExpiry: time.Now().Add(time.Hour), Status: domain.AccountStatusError, IsActive: true,
+	}
+	if err := accRepo.Create(ctx, acc); err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewPoller(accRepo, quotaRepo, WithBaseURL(server.URL), func(c *Config) {
+		c.localQuota = func(context.Context, string) ([]*domain.QuotaBucket, error) {
+			return []*domain.QuotaBucket{{AccountID: acc.ID, BucketID: "local", Window: "DAILY", RemainingFraction: 0.5}}, nil
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = p.PollAccount(ctx, acc.ID)
+	got, _ := accRepo.GetByID(ctx, acc.ID)
+	if got.Status == domain.AccountStatusError {
+		t.Fatal("an active error account must recover once its own authenticated quota call succeeds, even with IDE buckets")
+	}
+}

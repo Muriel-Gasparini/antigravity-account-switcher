@@ -48,6 +48,10 @@ type Config struct {
 	TokenRefresher    TokenRefresher
 	EventBroadcaster  domain.EventBroadcaster
 	EventRepo         domain.EventRepository
+
+	// localQuota reads the active account's quota from the running IDE. Defaults to the local language
+	// server when polling the real Cloud Code endpoint.
+	localQuota func(ctx context.Context, accountID string) ([]*domain.QuotaBucket, error)
 }
 
 // Option configures Config.
@@ -128,6 +132,9 @@ func NewPoller(
 
 	for _, opt := range opts {
 		opt(&cfg)
+	}
+	if cfg.localQuota == nil && cfg.BaseURL == DefaultBaseURL {
+		cfg.localQuota = QueryLocalLanguageServer
 	}
 
 	client := cfg.HTTPClient
@@ -322,19 +329,23 @@ func (p *Poller) pollAccount(ctx context.Context, acc *domain.Account, now time.
 
 	// 2. Fetch quota summary
 	var buckets []*domain.QuotaBucket
-	if acc.IsActive && p.cfg.BaseURL == DefaultBaseURL {
-		if lsBuckets, lsErr := QueryLocalLanguageServer(ctx, acc.ID); lsErr == nil && len(lsBuckets) > 0 {
+	if acc.IsActive && p.cfg.localQuota != nil {
+		if lsBuckets, lsErr := p.cfg.localQuota(ctx, acc.ID); lsErr == nil && len(lsBuckets) > 0 {
 			buckets = lsBuckets
 		}
 	}
 
+	// An account in error status still calls Cloud Code even when the IDE supplied buckets: only an
+	// authenticated answer of our own proves its login works again (step 3b).
 	authenticated := false
-	if len(buckets) == 0 {
+	if len(buckets) == 0 || acc.Status == domain.AccountStatusError {
 		b, synthetic, err := p.fetchQuotaSummary(ctx, acc)
-		if err != nil {
+		switch {
+		case err != nil && len(buckets) == 0:
 			return err
+		case err == nil && (len(buckets) == 0 || !synthetic):
+			buckets, authenticated = b, !synthetic
 		}
-		buckets, authenticated = b, !synthetic
 	}
 
 	// 3. Upsert buckets to SQLite
