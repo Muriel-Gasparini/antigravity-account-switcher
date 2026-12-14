@@ -1059,3 +1059,34 @@ func TestServer_ConfigAppliesRoutingFieldsToEngine(t *testing.T) {
 		t.Fatalf("routing fields must reach the engine, got %+v", setter)
 	}
 }
+
+func TestServer_RejectedConfigLeavesRunningSettings(t *testing.T) {
+	_, accRepo, quotaRepo, _, metricsSvc, broadcaster, eventRepo := setupTestWeb(t)
+	started := &config.Config{Port: 8080, ModelPrimary: "gemini-2.5-flash", ModelSecondary: "gemini-2.5-pro"}
+	server, err := NewServer(accRepo, quotaRepo, metricsSvc, broadcaster, eventRepo, nil, WithConfig(started))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+	// Valid secondary, invalid rule: the whole update must be rejected, including the secondary.
+	body := `{"model_secondary":"gemini-3-flash","fallback_rules":[{"match":"","target":"x"}]}`
+	resp, err := http.Post(ts.URL+"/api/config", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("an invalid rule must be rejected, got %d", resp.StatusCode)
+	}
+	resp, err = http.Get(ts.URL + "/api/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got ConfigResponse
+	_ = json.NewDecoder(resp.Body).Decode(&got)
+	resp.Body.Close()
+	if got.ModelSecondary != "gemini-2.5-pro" || len(got.FallbackRules) != 0 {
+		t.Fatalf("a rejected update must not change the running settings, got %+v", got)
+	}
+}

@@ -689,16 +689,19 @@ func (a *APIHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
 	// edits made to config.json (rules, priority, peer sync...) after this process started.
 	// Without a config.json the running settings (flags, environment) are the truth: LoadDiskConfig would
 	// return bare defaults and drop them.
-	var currentCfg *config.Config
+	var base *config.Config
 	_, statErr := os.Stat(config.ConfigFilePath())
 	if disk, err := config.LoadDiskConfig(); statErr == nil && err == nil && disk != nil {
-		currentCfg = disk
+		base = disk
 	} else if a.appConfig != nil {
-		currentCfg = a.appConfig
+		base = a.appConfig
 	} else {
-		currentCfg = config.DefaultConfig()
+		base = config.DefaultConfig()
 	}
-	a.appConfig = currentCfg
+	// Edit a copy: the running config only changes once the update is valid and saved. (Fields set below are
+	// replaced wholesale, never modified in place, so a shallow copy is enough.)
+	working := *base
+	currentCfg := &working
 
 	if req.ModelPrimary != nil {
 		if trimmed := strings.TrimSpace(*req.ModelPrimary); trimmed != "" {
@@ -749,7 +752,12 @@ func (a *APIHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	_ = config.Save(currentCfg)
+	if err := config.Save(currentCfg); err != nil {
+		a.cfgMu.Unlock()
+		writeErrorJSON(w, http.StatusInternalServerError, "could not save configuration", err)
+		return
+	}
+	a.appConfig = currentCfg
 
 	if a.fallbackConfigSetter != nil {
 		a.fallbackConfigSetter.SetFallbackConfig(
