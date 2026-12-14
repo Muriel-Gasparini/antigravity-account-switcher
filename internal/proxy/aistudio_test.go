@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -351,5 +352,43 @@ func TestWrapSSE_KeepsEventFraming(t *testing.T) {
 		if events := strings.Split(strings.TrimSuffix(out.String(), eol+eol), eol+eol); len(events) != 2 {
 			t.Fatalf("eol %q: expected 2 events, got %d: %q", eol, len(events), out.String())
 		}
+	}
+}
+
+func TestAIStudio_WaitsForBrieflyRateLimitedKey(t *testing.T) {
+	var calls atomic.Int32
+	ais := newFakeAIStudio(t, func(model, key string) (int, string) {
+		if calls.Add(1) == 1 {
+			return 429, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1s"}]}}`
+		}
+		return 200, ""
+	})
+	studio := NewAIStudio([]AIStudioKey{{Name: "only", Key: "key-1"}}, nil, ais.URL, nil)
+	studio.maxWait = 40 * time.Second
+	rec := httptest.NewRecorder()
+	go func() {
+		// Free the key early: the wait must notice the block ending, not sleep a fixed time.
+		time.Sleep(200 * time.Millisecond)
+		studio.mu.Lock()
+		for k := range studio.blocked {
+			studio.blocked[k] = time.Now().Add(300 * time.Millisecond)
+		}
+		studio.mu.Unlock()
+	}()
+	served, _, err := studio.Serve(context.Background(), rec, "/v1internal:streamGenerateContent", []byte(`{"model":"gemini-4-hydrogen","request":{"contents":[]}}`), "gemini-4-hydrogen-high", AIStudioRelay{})
+	if err != nil || !served {
+		t.Fatalf("a key that frees up within maxWait must serve: served=%v err=%v", served, err)
+	}
+}
+
+func TestAIStudio_DoesNotWaitForLongBlocks(t *testing.T) {
+	ais := newFakeAIStudio(t, func(model, key string) (int, string) {
+		return 429, `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"26000s"}]}}`
+	})
+	studio := NewAIStudio([]AIStudioKey{{Name: "only", Key: "key-1"}}, nil, ais.URL, nil)
+	start := time.Now()
+	served, _, err := studio.Serve(context.Background(), httptest.NewRecorder(), "/v1internal:streamGenerateContent", []byte(`{"model":"gemini-4-hydrogen","request":{"contents":[]}}`), "gemini-4-hydrogen-high", AIStudioRelay{})
+	if served || err != nil || time.Since(start) > 5*time.Second {
+		t.Fatalf("a daily-limit block must fail at once: served=%v err=%v took=%s", served, err, time.Since(start))
 	}
 }

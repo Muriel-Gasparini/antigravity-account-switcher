@@ -43,7 +43,14 @@ type AIStudio struct {
 	mu      sync.Mutex
 	blocked map[string]time.Time // "<key#>|<model>" or "<key#>|*" -> blocked until
 	next    int                  // round-robin start, spreads load over the keys
+
+	// maxWait is how long one request may wait for a rate-limited key to free up when every key is
+	// briefly blocked (per-minute limits), instead of failing the request at once.
+	maxWait time.Duration
 }
+
+// aiStudioMaxWait is the default AIStudio.maxWait.
+const aiStudioMaxWait = 45 * time.Second
 
 // NewAIStudio returns nil when there are no usable keys.
 func NewAIStudio(keys []AIStudioKey, models []string, baseURL string, client *http.Client) *AIStudio {
@@ -79,7 +86,7 @@ func NewAIStudio(keys []AIStudioKey, models []string, baseURL string, client *ht
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Minute}
 	}
-	return &AIStudio{baseURL: strings.TrimRight(baseURL, "/"), keys: usable, models: allowed, client: client, blocked: map[string]time.Time{}}
+	return &AIStudio{baseURL: strings.TrimRight(baseURL, "/"), keys: usable, models: allowed, client: client, blocked: map[string]time.Time{}, maxWait: aiStudioMaxWait}
 }
 
 var thinkingSuffix = regexp.MustCompile(`-(minimal|low|medium|high|xhigh|max)$`)
@@ -129,6 +136,26 @@ func (a *AIStudio) block(i int, base string, d time.Duration) {
 	a.mu.Unlock()
 }
 
+// soonestFree returns how long until the first key blocked for base (not a whole-key block) frees up;
+// 0 when no key is waiting on a model block.
+func (a *AIStudio) soonestFree(base string) time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	var best time.Duration
+	for i := range a.keys {
+		if until, ok := a.blocked[fmt.Sprintf("%d|*", i)]; ok && now.Before(until) {
+			continue
+		}
+		if until, ok := a.blocked[fmt.Sprintf("%d|%s", i, base)]; ok && now.Before(until) {
+			if d := until.Sub(now); best == 0 || d < best {
+				best = d
+			}
+		}
+	}
+	return best
+}
+
 // candidates returns the key indexes that are not blocked for base, starting at the round-robin cursor.
 func (a *AIStudio) candidates(base string) []int {
 	a.mu.Lock()
@@ -175,7 +202,45 @@ func (a *AIStudio) Serve(ctx context.Context, w http.ResponseWriter, path string
 	}
 	url := a.baseURL + "/models/" + base + ":" + method
 
+	// The wait budget starts once every key has been tried: trying 20 keys one after another can itself take
+	// most of a minute, and must not use up the time a briefly rate-limited key needs to free up.
+	var deadline time.Time
+	for waited := false; ; waited = true {
+		var st aiStudioAttempt
+		served, keyName, err = a.serveKeys(ctx, w, url, payload, stream, base, relay, &st)
+		if served || err != nil {
+			return served, keyName, err
+		}
+		wait := a.soonestFree(base)
+		if deadline.IsZero() {
+			deadline = time.Now().Add(a.maxWait)
+		}
+		if wait <= 0 || time.Until(deadline) < wait {
+			log.Printf("aistudio %s: no key could serve (tried=%d rate-limited=%d unavailable=%d); next key free in %s",
+				base, st.tried, st.limited, st.unavailable, wait.Round(time.Second))
+			return false, "", nil
+		}
+		if !waited {
+			log.Printf("aistudio %s: every key is rate-limited; waiting %s for the next one", base, wait.Round(time.Second))
+		}
+		// Re-check every second: another request may free a key, or a block may be shortened.
+		t := time.NewTimer(min(wait, time.Second))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false, "", ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// aiStudioAttempt counts what happened to the keys tried by one serveKeys pass.
+type aiStudioAttempt struct{ tried, limited, unavailable int }
+
+// serveKeys tries every key not blocked for base once.
+func (a *AIStudio) serveKeys(ctx context.Context, w http.ResponseWriter, url string, payload []byte, stream bool, base string, relay AIStudioRelay, st *aiStudioAttempt) (served bool, keyName string, err error) {
 	for _, i := range a.candidates(base) {
+		st.tried++
 		if ctx.Err() != nil {
 			return false, "", ctx.Err()
 		}
@@ -190,6 +255,7 @@ func (a *AIStudio) Serve(ctx context.Context, w http.ResponseWriter, path string
 		resp, dErr := a.client.Do(req)
 		if dErr != nil {
 			log.Printf("aistudio %s key=%s error: %v", base, key.Name, dErr)
+			st.unavailable++
 			continue
 		}
 		if resp.StatusCode/100 == 2 {
@@ -213,6 +279,7 @@ func (a *AIStudio) Serve(ctx context.Context, w http.ResponseWriter, path string
 		_ = resp.Body.Close()
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
+			st.limited++
 			a.block(i, base, aiStudioRetryDelay(errBody))
 		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusForbidden:
 			a.block(i, "*", 6*time.Hour)
@@ -223,6 +290,7 @@ func (a *AIStudio) Serve(ctx context.Context, w http.ResponseWriter, path string
 			a.block(i, "*", 6*time.Hour)
 			log.Printf("aistudio key=%s invalid: %s", key.Name, upstreamErrorMessage(errBody))
 		case resp.StatusCode >= 500:
+			st.unavailable++
 			log.Printf("aistudio %s key=%s %d: %s", base, key.Name, resp.StatusCode, upstreamErrorMessage(errBody))
 		default:
 			// The request itself was rejected: another key would reject it too.
