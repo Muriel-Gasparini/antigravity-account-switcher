@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -67,7 +68,9 @@ func Open(dbPath string) (*DB, error) {
 	}
 
 	// The database holds OAuth refresh tokens: keep it (and its WAL/SHM side files) private to the owner.
-	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+	// Windows has no permission bits (Chmod only toggles read-only); there the default location inside the
+	// user's profile folder is already limited to that user, SYSTEM and Administrators by its inherited ACL.
+	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") && runtime.GOOS != "windows" {
 		for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
 			if fi, statErr := os.Stat(p); statErr == nil && fi.Mode().Perm()&0o077 != 0 {
 				if err := os.Chmod(p, 0o600); err != nil {
