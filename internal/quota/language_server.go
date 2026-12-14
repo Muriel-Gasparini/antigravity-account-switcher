@@ -365,6 +365,11 @@ func extractModels(p *modelsPayload) ([]*domain.ModelInfo, error) {
 	return result, nil
 }
 
+// cloudCodeUserAgent identifies model-list requests. Google only lists newer models (Gemini 4 Carbon/Neon/
+// Hydrogen) for recent client versions: with an old version they are missing, and the pool then believes no
+// account offers them.
+const cloudCodeUserAgent = "antigravity/cli/2.39.0 (aidev_client; os_type=linux; arch=amd64; cl=976013059; auth_method=consumer)"
+
 // FetchAvailableModelsFromCloudCode queries Cloud Code PA at /v1internal:fetchAvailableModels using a Bearer token.
 func FetchAvailableModelsFromCloudCode(ctx context.Context, token string) ([]*domain.ModelInfo, error) {
 	if strings.TrimSpace(token) == "" {
@@ -378,7 +383,7 @@ func FetchAvailableModelsFromCloudCode(ctx context.Context, token string) ([]*do
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "antigravity/cli/1.1.26 (aidev_client; os_type=linux; arch=amd64; cl=976013059; auth_method=consumer)")
+	req.Header.Set("User-Agent", cloudCodeUserAgent)
 
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Do(req)
