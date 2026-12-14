@@ -387,7 +387,10 @@ func wrapSSE(dst io.Writer, src io.Reader) error {
 			trimmed := bytes.TrimRight(line, "\r\n")
 			if bytes.HasPrefix(trimmed, []byte("data:")) {
 				payload := bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))
-				line = append(append([]byte("data: "), wrapResponseJSON(payload)...), '\n')
+				// Keep the line's own ending: AI Studio uses CRLF, and mixing "\n" with the CRLF blank line
+				// that follows ("\n\r\n") stops clients from finding event boundaries.
+				eol := line[len(trimmed):]
+				line = append(append([]byte("data: "), wrapResponseJSON(payload)...), eol...)
 			}
 			if _, wErr := dst.Write(line); wErr != nil {
 				return wErr

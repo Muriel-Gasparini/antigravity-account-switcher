@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 
 	"encoding/json"
@@ -330,5 +331,25 @@ func TestE2E_AIStudioServesWithEmptyPool(t *testing.T) {
 		WithFallbackRules(userChainRules), WithContinueWith(nil), WithForcePrimary(false))
 	if code, body := genBody(t, env.server.URL, "gemini-4-neon-high"); code != 200 || !strings.Contains(body, "from gemini-4-neon") {
 		t.Fatalf("AI Studio must serve even without pool accounts, got %d %s", code, body)
+	}
+}
+
+// AI Studio ends events with CRLF ("data: {...}\r\n\r\n"). The wrapped stream must keep one consistent line
+// ending; mixing "\n" and "\r\n" ("data: {...}\n\r\n") makes clients that split events on "\r\n\r\n" merge
+// all events into one payload ("proto: syntax error (line 2:1): unexpected token {").
+func TestWrapSSE_KeepsEventFraming(t *testing.T) {
+	for _, eol := range []string{"\r\n", "\n"} {
+		in := "data: {\"a\":1}" + eol + eol + "data: {\"b\":2}" + eol + eol
+		var out bytes.Buffer
+		if err := wrapSSE(&out, strings.NewReader(in)); err != nil {
+			t.Fatal(err)
+		}
+		want := `data: {"response":{"a":1}}` + eol + eol + `data: {"response":{"b":2}}` + eol + eol
+		if out.String() != want {
+			t.Fatalf("eol %q:\n got %q\nwant %q", eol, out.String(), want)
+		}
+		if events := strings.Split(strings.TrimSuffix(out.String(), eol+eol), eol+eol); len(events) != 2 {
+			t.Fatalf("eol %q: expected 2 events, got %d: %q", eol, len(events), out.String())
+		}
 	}
 }
