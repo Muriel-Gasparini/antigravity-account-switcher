@@ -136,8 +136,8 @@ func (a *AIStudio) block(i int, base string, d time.Duration) {
 	a.mu.Unlock()
 }
 
-// soonestFree returns how long until the first key blocked for base (not a whole-key block) frees up;
-// 0 when no key is waiting on a model block.
+// soonestFree returns how long until the first key blocked for base frees up, when every usable key is blocked
+// for base. It returns 0 when no key is blocked for base, or when some usable key is not blocked at all.
 func (a *AIStudio) soonestFree(base string) time.Duration {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -147,10 +147,14 @@ func (a *AIStudio) soonestFree(base string) time.Duration {
 		if until, ok := a.blocked[fmt.Sprintf("%d|*", i)]; ok && now.Before(until) {
 			continue
 		}
-		if until, ok := a.blocked[fmt.Sprintf("%d|%s", i, base)]; ok && now.Before(until) {
-			if d := until.Sub(now); best == 0 || d < best {
-				best = d
-			}
+		until, ok := a.blocked[fmt.Sprintf("%d|%s", i, base)]
+		if !ok || !now.Before(until) {
+			// A usable key just failed for another reason (server error, broken stream): waiting would
+			// only delay the next fallback.
+			return 0
+		}
+		if d := until.Sub(now); best == 0 || d < best {
+			best = d
 		}
 	}
 	return best
@@ -269,7 +273,16 @@ func (a *AIStudio) serveKeys(ctx context.Context, w http.ResponseWriter, url str
 				}
 				writeAIStudioUnary(w, b, relay)
 			} else {
-				writeAIStudioStream(w, resp, relay)
+				// Nothing has been sent yet: make sure the stream really starts before answering 200, so a
+				// stream that ends or breaks at once still falls through to the next key or model.
+				body, ok := firstSSEEvent(resp.Body)
+				if !ok {
+					_ = resp.Body.Close()
+					log.Printf("aistudio %s key=%s stream ended before its first event", base, key.Name)
+					st.unavailable++
+					continue
+				}
+				writeAIStudioStream(w, body, relay)
 				_ = resp.Body.Close()
 			}
 			log.Printf("aistudio %s served by key=%s dur=%s", base, key.Name, time.Since(start).Round(time.Millisecond))
@@ -432,11 +445,32 @@ func writeAIStudioUnary(w http.ResponseWriter, body []byte, relay AIStudioRelay)
 
 // writeAIStudioStream relays a streamed answer in Cloud Code shape: every SSE payload is wrapped as
 // {"response": ...}, the envelope v1internal uses.
-func writeAIStudioStream(w http.ResponseWriter, resp *http.Response, relay AIStudioRelay) {
+// aiStudioFirstEventMax bounds how much of a stream is buffered while waiting for its first event.
+const aiStudioFirstEventMax = 4 << 20
+
+// firstSSEEvent reads src up to and including its first data line. It returns a reader that replays what was
+// read followed by the rest of src, or ok=false when src ends or fails before any data line.
+func firstSSEEvent(src io.Reader) (io.Reader, bool) {
+	br := bufio.NewReaderSize(src, 64*1024)
+	var seen []byte
+	for len(seen) < aiStudioFirstEventMax {
+		line, err := br.ReadBytes('\n')
+		seen = append(seen, line...)
+		if bytes.HasPrefix(bytes.TrimSpace(line), []byte("data:")) {
+			return io.MultiReader(bytes.NewReader(seen), br), true
+		}
+		if err != nil {
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func writeAIStudioStream(w http.ResponseWriter, body io.Reader, relay AIStudioRelay) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.WriteHeader(http.StatusOK)
 	pr, pw := io.Pipe()
-	go func() { _ = pw.CloseWithError(wrapSSE(pw, resp.Body)) }()
+	go func() { _ = pw.CloseWithError(wrapSSE(pw, body)) }()
 	if relay.Stream != nil {
 		relay.Stream(w, pr)
 	} else {

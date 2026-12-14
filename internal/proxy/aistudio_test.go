@@ -392,3 +392,37 @@ func TestAIStudio_DoesNotWaitForLongBlocks(t *testing.T) {
 		t.Fatalf("a daily-limit block must fail at once: served=%v err=%v took=%s", served, err, time.Since(start))
 	}
 }
+
+func TestAIStudio_StreamThatEndsBeforeFirstEventTriesNextKey(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		if calls.Add(1) == 1 {
+			return // ends with no event at all
+		}
+		_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}\r\n\r\n"))
+	}))
+	defer srv.Close()
+	studio := NewAIStudio([]AIStudioKey{{Name: "k1", Key: "key-1"}, {Name: "k2", Key: "key-2"}}, nil, srv.URL, nil)
+	rec := httptest.NewRecorder()
+	served, keyName, err := studio.Serve(context.Background(), rec, "/v1internal:streamGenerateContent", []byte(`{"model":"gemini-4-hydrogen","request":{"contents":[]}}`), "gemini-4-hydrogen-high", AIStudioRelay{})
+	if err != nil || !served || calls.Load() != 2 {
+		t.Fatalf("an empty stream must fall through to the next key: served=%v key=%s calls=%d err=%v", served, keyName, calls.Load(), err)
+	}
+	if !strings.Contains(rec.Body.String(), `"response"`) || !strings.Contains(rec.Body.String(), "\r\n\r\n") {
+		t.Fatalf("the served stream must be relayed intact, got %q", rec.Body.String())
+	}
+}
+
+func TestAIStudio_NoWaitWhileAUsableKeyIsUnblocked(t *testing.T) {
+	studio := NewAIStudio([]AIStudioKey{{Name: "k1", Key: "key-1"}, {Name: "k2", Key: "key-2"}}, nil, "http://unused", nil)
+	studio.block(0, "gemini-4-hydrogen", time.Minute)
+	if d := studio.soonestFree("gemini-4-hydrogen"); d != 0 {
+		t.Fatalf("key 2 is not blocked, so there is nothing to wait for, got %s", d)
+	}
+	studio.block(1, "gemini-4-hydrogen", 30*time.Second)
+	if d := studio.soonestFree("gemini-4-hydrogen"); d <= 0 || d > 30*time.Second {
+		t.Fatalf("with every key blocked the shortest block decides, got %s", d)
+	}
+}
