@@ -1041,7 +1041,11 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			_ = resp.Body.Close()
-			out := h.failoverEngine.PoolQuotaView(ctx, currentPath, decoded)
+			var fromID string
+			if currentAcc != nil {
+				fromID = currentAcc.ID
+			}
+			out := h.failoverEngine.PoolQuotaViewFrom(ctx, currentPath, decoded, fromID)
 			w.Header().Del("Content-Encoding")
 			w.Header().Set("Content-Length", strconv.Itoa(len(out)))
 			w.WriteHeader(resp.StatusCode)

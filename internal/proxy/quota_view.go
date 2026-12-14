@@ -96,6 +96,13 @@ func (f *FailoverEngine) servingAccount(ctx context.Context, accounts []*domain.
 // quota groups that no account can serve keep the upstream values (including their reset time).
 // On any parse problem the body is returned unchanged.
 func (f *FailoverEngine) PoolQuotaView(ctx context.Context, path string, body []byte) []byte {
+	return f.PoolQuotaViewFrom(ctx, path, body, "")
+}
+
+// PoolQuotaViewFrom is PoolQuotaView for an answer that came from account fromID. When another account would
+// serve a model the answer reports as used up, but that account's quota is not tracked (paid accounts only
+// report Claude buckets), the model is reported as available: the 0% describes fromID, not the pool.
+func (f *FailoverEngine) PoolQuotaViewFrom(ctx context.Context, path string, body []byte, fromID string) []byte {
 	if f == nil || !f.routingEnabled() || len(body) == 0 {
 		return body
 	}
@@ -128,7 +135,13 @@ func (f *FailoverEngine) PoolQuotaView(ctx context.Context, path string, body []
 				continue
 			}
 			cur, _ := qi["remainingFraction"].(float64)
-			if pf, known := f.poolFraction(ctx, acc, CategorizeModel(id), ""); known && pf > cur {
+			pf, known := f.poolFraction(ctx, acc, CategorizeModel(id), "")
+			if !known && cur <= 0 && fromID != "" && acc.ID != fromID {
+				// Another account can serve it; without this the client refuses to send at all, and
+				// routing deals with a request that turns out to be over quota.
+				pf, known = 1, true
+			}
+			if known && pf > cur {
 				qi["remainingFraction"] = pf
 				delete(qi, "resetTime")
 				changed = true
@@ -166,7 +179,11 @@ func (f *FailoverEngine) PoolQuotaView(ctx context.Context, path string, body []
 				}
 				window, _ := b["window"].(string)
 				cur, _ := b["remainingFraction"].(float64)
-				if pf, known := f.poolFraction(ctx, acc, cat, window); known && pf > cur {
+				pf, known := f.poolFraction(ctx, acc, cat, window)
+				if !known && cur <= 0 && fromID != "" && acc.ID != fromID {
+					pf, known = 1, true // as above: another account serves it, quota untracked
+				}
+				if known && pf > cur {
 					b["remainingFraction"] = pf
 					delete(b, "resetTime")
 					changed = true

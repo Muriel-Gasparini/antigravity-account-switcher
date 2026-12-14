@@ -523,3 +523,25 @@ func TestE2E_PoolWideNotFoundIsReportedAsQuota(t *testing.T) {
 		t.Fatalf("expected a 429 RESOURCE_EXHAUSTED when the whole pool is out, got %d %s", code, body)
 	}
 }
+
+func TestPoolQuotaView_UntrackedOtherAccountReportsAvailable(t *testing.T) {
+	env := newRoutedEnv(t, func(string, string) (int, string) { return 200, "" }, standardAccounts())
+	ctx := context.Background()
+	accounts, _ := env.engine.listAccounts(ctx)
+	serving := env.engine.servingAccount(ctx, accounts, "gemini-4-hydrogen-high")
+	if serving == nil {
+		t.Fatal("some account must be able to serve Hydrogen")
+	}
+	other := "not-the-serving-account"
+	in := `{"models":{"gemini-4-hydrogen-high":{"quotaInfo":{"remainingFraction":0,"resetTime":"2026-12-19T22:35:10Z"}}}}`
+
+	// The 0% came from an account other than the one that would serve the model: report it available.
+	out := string(env.engine.PoolQuotaViewFrom(ctx, "/v1internal:fetchAvailableModels", []byte(in), other))
+	if strings.Contains(out, "resetTime") || !strings.Contains(out, `"remainingFraction":1`) {
+		t.Fatalf("another account serves Hydrogen, so it must show as available, got %s", out)
+	}
+	// The 0% came from the serving account itself: it really is out, keep the upstream values.
+	if out := string(env.engine.PoolQuotaViewFrom(ctx, "/v1internal:fetchAvailableModels", []byte(in), serving.ID)); out != in {
+		t.Fatalf("the serving account's own 0%% must be kept, got %s", out)
+	}
+}
