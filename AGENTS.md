@@ -7,7 +7,7 @@ When developers work intensively with Antigravity 2.0, requests to Google Cloud 
 
 The switcher runs as a high-performance local supervisor that:
 1. Intercepts outgoing requests to Google Cloud Code PA.
-2. Buffers request bodies up to 100MB in memory.
+2. Buffers request bodies up to 256MiB in memory.
 3. Automatically rotates to the next available account in the pool upon receiving an HTTP 429 or quota-exhausted response.
 4. Seamlessly replays the in-flight request in memory without interrupting agent thinking or breaking SSE token streaming.
 5. Monitors account quota reset windows to automatically re-enable accounts once restored.
@@ -62,7 +62,7 @@ The codebase adheres strictly to **Clean Architecture / Hexagonal Principles**:
 |                  ANTIGRAVITY ACCOUNT SWITCHER (Single Binary)           |
 |                                                                         |
 |  [Launcher / Supervisor]       [In-Process Proxy & Failover]            |
-|  * Linux PR_SET_PDEATHSIG      * 100MB Replay Request Buffer            |
+|  * Linux PR_SET_PDEATHSIG      * 256MiB Replay Request Buffer           |
 |  * Scoped Environment Vars     * Dynamic Active Bearer Injection        |
 |  * Subprocess Lifecycle        * Instant 429 Failover & Replay          |
 |                                * SSE Stream Interceptor & Metrics       |
@@ -91,7 +91,7 @@ The codebase adheres strictly to **Clean Architecture / Hexagonal Principles**:
 2. **Layer Separation**:
    - `internal/domain/`: Enterprise business rules, core entities (`Account`, `QuotaBucket`, `TokenMetric`, `ProxyEvent`), and interfaces (repository and service contracts). No external dependencies.
    - `internal/store/sqlite/`: Thread-safe persistence adapter in WAL mode (`journal_mode=WAL`, `busy_timeout=5000`).
-   - `internal/proxy/`: In-memory reverse and forward proxy, 100MB request buffer (`NewBufferedRequestWithLimit`), dynamic Bearer token replacement, failover engine, and SSE stream parsing.
+   - `internal/proxy/`: In-memory reverse and forward proxy, 256MiB request buffer (`NewBufferedRequestWithLimit`), dynamic Bearer token replacement, failover engine, and SSE stream parsing.
    - `internal/launcher/`: Process supervisor. Couples process lifecycles via Linux `PR_SET_PDEATHSIG` (if switcher dies, child dies; if child exits, switcher terminates cleanly).
    - `internal/quota/`: Background daemon querying Google Cloud Code PA API endpoints and probing local `language_server` sockets.
    - `internal/oauth/`: RFC 8252 loopback OAuth2 server for account onboarding.
@@ -99,6 +99,15 @@ The codebase adheres strictly to **Clean Architecture / Hexagonal Principles**:
 3. **Transition-Edge Event Logging (No Request-Level Flooding)**:
    - State transitions (e.g. switching from primary to secondary model upon 429, predictive fallback on quota exhaustion, or quota restoration) must emit user-facing logs **strictly once per transition**.
    - Subsequent in-flight requests and streaming SSE chunks during the degraded state must proceed silently without repeating the transition banner, preserving clean terminal output and preventing log pollution.
+
+### Routing, Fallback Chains & AI Studio
+- `FailoverEngine` (`internal/proxy/priority.go`) picks the account per request: `account_priority` order, then eligibility (quota bucket, model block, Google verification state, paid-only rules). A Claude `429` blocks the whole Claude family on that account; a Gemini `429` blocks only that model.
+- `fallback_rules` chains are evaluated against the **originally requested** model (`WithOriginalModel` context). A failed fallback target is retried on the next account before stepping down; chain exhaustion answers `429`.
+- Claude-built requests rewritten to Gemini get `thinkingConfig {includeThoughts:true, thinkingBudget:-1}` (`NormalizeGeminiThinking`), otherwise Gemini writes its reasoning into the visible answer.
+- `internal/proxy/aistudio.go` adds Gemini API keys as a backend that runs after the pool and before any downgrade (`ProxyHandler.tryAIStudio`, hooked at pick, fallback and exhaustion). It translates v1internal bodies to the public API and wraps responses back as `{"response": ...}`. Keys live in a 0600 JSON file kept outside the repo; never log key values.
+- Peer sync (`internal/peersync`) shares block marks as `cat:<family>`, `verify` or `model:<full model ID>` (never a local rule key) with the time each was learned; receivers map model IDs onto their own rule keys and cap stale copies of blocks they already shortened.
+- Launchers attach to a shared pool only if `GET /api/proxy/health` answers `{"service":"antigravity-account-switcher","proxy":true}`.
+- `token_metrics.account_id` is a source ID, not a foreign key (migration 2): pool account IDs plus `aistudio`. Triggers still delete an account's metrics with the account and drop late writes for accounts that no longer exist (migration 3).
 
 ---
 

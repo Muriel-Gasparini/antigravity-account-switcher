@@ -36,6 +36,59 @@ type Config struct {
 	FallbackSecondaryEnabled bool   `json:"fallback_secondary_enabled"`
 	ClientID                 string `json:"client_id,omitempty"`
 	ClientSecret             string `json:"client_secret,omitempty"`
+
+	// FallbackRules maps a requested model family to the model it should fall back to when its
+	// quota is exhausted, e.g. {"match": "hydrogen", "target": "claude-sonnet-5-5-medium"}.
+	// Rules are evaluated in order; "match" is a case-insensitive substring of the requested model ID.
+	FallbackRules []FallbackRule `json:"fallback_rules,omitempty"`
+	// ContinueWith is the last-resort model list: when a request's model (and its fallback chain) cannot be
+	// served by any account, continue with the first of these models that some account can serve.
+	// It is part of priority routing, so it only applies once AccountPriority or FallbackRules is set.
+	ContinueWith []string `json:"continue_with,omitempty"`
+	// AccountPriority lists e-mails in the order accounts should be preferred. Unlisted accounts follow,
+	// least recently used first. Preferred accounts are returned to as soon as they have capacity again.
+	AccountPriority []string `json:"account_priority,omitempty"`
+	// PeerSync shares account exhaustion knowledge with switcher instances on other machines.
+	PeerSync *PeerSyncConfig `json:"peer_sync,omitempty"`
+	// ExternalProxy makes `launch` attach Antigravity to an already running pool service
+	// (e.g. "http://127.0.0.1:1831") so the IDE and other clients share one pool and one routing state.
+	ExternalProxy string `json:"external_proxy,omitempty"`
+	// ForcePrimary rewrites every request to model_primary before dispatch (legacy behaviour).
+	// nil means enabled. Set to false to honour the model chosen in the Antigravity UI.
+	ForcePrimary *bool `json:"force_primary,omitempty"`
+	// AIStudio serves Gemini models through Gemini API keys when no pool account can.
+	AIStudio *AIStudioConfig `json:"aistudio,omitempty"`
+}
+
+// AIStudioConfig configures the AI Studio (Gemini API key) backend.
+type AIStudioConfig struct {
+	Enabled  bool     `json:"enabled"`
+	KeysFile string   `json:"keys_file"`          // JSON list of {"name","key"}; keep it 0600
+	Models   []string `json:"models,omitempty"`   // AI Studio model IDs it may serve; default carbon, neon, hydrogen
+	BaseURL  string   `json:"base_url,omitempty"` // default https://generativelanguage.googleapis.com/v1beta
+}
+
+// PeerSyncConfig configures cross-machine sharing of exhaustion marks.
+type PeerSyncConfig struct {
+	Listen       string   `json:"listen"`                  // e.g. "192.0.2.10:1839" (private network address)
+	Token        string   `json:"token"`                   // shared secret, identical on all peers (>= 16 chars)
+	Peers        []string `json:"peers"`                   // e.g. ["http://192.0.2.20:1839"]
+	PullInterval string   `json:"pull_interval,omitempty"` // default "30s"
+}
+
+// FallbackRule is a per-model-family fallback mapping.
+type FallbackRule struct {
+	Match  string   `json:"match"`
+	Target string   `json:"target"`
+	Then   []string `json:"then,omitempty"` // further fallbacks, tried in order when Target is unavailable too
+	// PaidOnly routes the matched model only to paid accounts (accounts whose model list has Claude enabled).
+	// Free accounts are never tried for it; they can still serve fallback targets.
+	PaidOnly bool `json:"paid_only,omitempty"`
+}
+
+// ForcePrimaryEnabled reports whether requests are rewritten to model_primary (default true).
+func (c *Config) ForcePrimaryEnabled() bool {
+	return c.ForcePrimary == nil || *c.ForcePrimary
 }
 
 // ConfigDir returns the default configuration directory (~/.config/antigravity-account-switcher).
@@ -143,6 +196,11 @@ func Load() (*Config, error) {
 			cfg.FallbackSecondaryEnabled = b
 		}
 	}
+	if envForce := os.Getenv("ANTIGRAVITY_FORCE_PRIMARY"); envForce != "" {
+		if b, err := ParseBool(envForce); err == nil {
+			cfg.ForcePrimary = &b
+		}
+	}
 	if envClientID := os.Getenv("ANTIGRAVITY_CLIENT_ID"); envClientID != "" {
 		cfg.ClientID = strings.TrimSpace(envClientID)
 	}
@@ -219,6 +277,16 @@ func (c *Config) Validate() error {
 		}
 		if strings.EqualFold(primary, secondary) {
 			return fmt.Errorf("model_primary and model_secondary cannot be identical (%q)", c.ModelPrimary)
+		}
+	}
+	for i, r := range c.FallbackRules {
+		match := strings.TrimSpace(r.Match)
+		target := strings.TrimSpace(r.Target)
+		if match == "" || target == "" {
+			return fmt.Errorf("fallback_rules[%d]: match and target are required", i)
+		}
+		if strings.Contains(strings.ToLower(target), strings.ToLower(match)) {
+			return fmt.Errorf("fallback_rules[%d]: target %q matches its own rule %q (infinite fallback)", i, target, match)
 		}
 	}
 	return nil

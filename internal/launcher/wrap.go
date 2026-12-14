@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -34,9 +35,12 @@ type Config struct {
 	ModelPrimary             string
 	ModelSecondary           string
 	FallbackSecondaryEnabled bool
-	Stdin                    io.Reader
-	Stdout                   io.Writer
-	Stderr                   io.Writer
+	// ExternalProxy, when set and healthy, makes Wrap attach the child to an already running switcher
+	// (e.g. the shared pool service) instead of starting a private in-process proxy.
+	ExternalProxy string
+	Stdin         io.Reader
+	Stdout        io.Writer
+	Stderr        io.Writer
 
 	// Injectable dependencies for unit and integration testing
 	DB     *sqlite.DB
@@ -54,6 +58,35 @@ func WithModelFallback(primary, secondary string, enabled bool) Option {
 		c.ModelSecondary = secondary
 		c.FallbackSecondaryEnabled = enabled
 	}
+}
+
+// WithExternalProxy attaches the supervised command to an already running switcher at url
+// (falls back to an in-process proxy when it is unreachable).
+func WithExternalProxy(url string) Option {
+	return func(c *Config) { c.ExternalProxy = strings.TrimRight(strings.TrimSpace(url), "/") }
+}
+
+// externalProxyHealthy reports whether a running switcher with its proxy enabled answers on url. Only
+// the switcher's own health answer counts: a frontend that serves the dashboard (200 with HTML) but does
+// not forward proxy calls is rejected.
+func externalProxyHealthy(url string) bool {
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(url + web.ProxyHealthPath)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var h struct {
+		Service string `json:"service"`
+		Proxy   bool   `json:"proxy"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&h); err != nil {
+		return false
+	}
+	return h.Service == web.ProxyHealthService && h.Proxy
 }
 
 // WithPort sets the switcher listening port (0 allocates a random ephemeral port).
@@ -163,6 +196,18 @@ func Wrap(ctx context.Context, cmdArgs []string, opts ...Option) (int, error) {
 		opt(&cfg)
 	}
 
+	if cfg.ExternalProxy != "" && cfg.Server == nil {
+		if externalProxyHealthy(cfg.ExternalProxy) {
+			fmt.Printf("\n==> Attaching to shared switcher pool at %s\n", cfg.ExternalProxy)
+			fmt.Printf("    Supervising:   %s\n\n", cmdArgs[0])
+			if cfg.OpenBrowser {
+				_ = openInBrowser(cfg.ExternalProxy + "/")
+			}
+			return superviseChild(ctx, cfg, cmdArgs, cfg.ExternalProxy)
+		}
+		fmt.Fprintf(cfg.Stderr, "Warning: shared switcher at %s is unreachable; starting a private in-process proxy instead\n", cfg.ExternalProxy)
+	}
+
 	var dbToClose *sqlite.DB
 	server := cfg.Server
 	poller := cfg.Poller
@@ -230,6 +275,11 @@ func Wrap(ctx context.Context, cmdArgs []string, opts ...Option) (int, error) {
 			eventRepo,
 			proxy.WithQuotaRepository(quotaRepo),
 			proxy.WithModelFallback(cfg.ModelPrimary, cfg.ModelSecondary, cfg.FallbackSecondaryEnabled),
+			proxy.WithModelAvailability(quota.FetchAvailableModelsFromCloudCode),
+			proxy.WithFallbackRules(appCfg.FallbackRules),
+			proxy.WithAccountPriority(appCfg.AccountPriority),
+			proxy.WithContinueWith(appCfg.ContinueWith),
+			proxy.WithForcePrimary(appCfg.ForcePrimaryEnabled()),
 		)
 		oauthService = oauth.NewOAuthService(accRepo)
 
@@ -250,6 +300,9 @@ func Wrap(ctx context.Context, cmdArgs []string, opts ...Option) (int, error) {
 			proxy.WithEventRepository(eventRepo),
 			proxy.WithFailoverEngine(failoverEngine),
 			proxy.WithTokenRefresher(tokenRefresher),
+		}
+		if a := appCfg.AIStudio; a != nil {
+			proxyOpts = append(proxyOpts, proxy.WithAIStudio(proxy.AIStudioFromConfig(a.Enabled, a.KeysFile, a.Models, a.BaseURL)))
 		}
 		if cfg.TargetURL != "" {
 			proxyOpts = append(proxyOpts, proxy.WithTargetURL(cfg.TargetURL))
@@ -383,6 +436,35 @@ func Wrap(ctx context.Context, cmdArgs []string, opts ...Option) (int, error) {
 		}()
 	}
 
+	return superviseChild(ctx, cfg, cmdArgs, proxyURL)
+}
+
+func defaultDBPath() string {
+	if envPath := os.Getenv("ANTIGRAVITY_DB_PATH"); envPath != "" {
+		return envPath
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "antigravity-accounts.db"
+	}
+	return fmt.Sprintf("%s/.config/antigravity-account-switcher/accounts.db", home)
+}
+
+func openInBrowser(url string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", url)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	default:
+		cmd = exec.Command("xdg-open", url)
+	}
+	return cmd.Start()
+}
+
+// superviseChild runs cmdArgs with proxy variables scoped to proxyURL and forwards signals until it exits.
+func superviseChild(ctx context.Context, cfg Config, cmdArgs []string, proxyURL string) (int, error) {
 	// 4. Construct child process
 	childCmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
 	scopedEnv := BuildScopedEnv(os.Environ(), proxyURL)
@@ -464,28 +546,4 @@ func Wrap(ctx context.Context, cmdArgs []string, opts ...Option) (int, error) {
 	}
 
 	return exitCode, waitErr
-}
-
-func defaultDBPath() string {
-	if envPath := os.Getenv("ANTIGRAVITY_DB_PATH"); envPath != "" {
-		return envPath
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "antigravity-accounts.db"
-	}
-	return fmt.Sprintf("%s/.config/antigravity-account-switcher/accounts.db", home)
-}
-
-func openInBrowser(url string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("open", url)
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
-	default:
-		cmd = exec.Command("xdg-open", url)
-	}
-	return cmd.Start()
 }

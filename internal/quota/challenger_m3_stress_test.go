@@ -299,16 +299,24 @@ func TestChallenger_Poller_RapidQuotaReset_Prong1AndProng2(t *testing.T) {
 		{AccountID: errorAcc.ID, BucketID: "b1", RemainingFraction: 1.0, ResetTime: past},
 	})
 
-	_ = poller.PollOnce(ctx)
+	// Failing upstream: reset-time elapsed alone must never revive an error account.
 	_ = pFail.PollOnce(ctx)
+
+	errCheck, _ := accRepo.GetByID(ctx, errorAcc.ID)
+	if errCheck.Status != domain.AccountStatusError {
+		t.Errorf("error account was improperly restored by reset time: %s", errCheck.Status)
+	}
+
+	// Healthy upstream: a successful authenticated quota poll self-heals the error account.
+	_ = poller.PollOnce(ctx)
 
 	disCheck, _ := accRepo.GetByID(ctx, disabledAcc.ID)
 	if disCheck.Status != domain.AccountStatusDisabled {
 		t.Errorf("disabled account was improperly restored: %s", disCheck.Status)
 	}
-	errCheck, _ := accRepo.GetByID(ctx, errorAcc.ID)
-	if errCheck.Status != domain.AccountStatusError {
-		t.Errorf("error account was improperly restored: %s", errCheck.Status)
+	errCheck, _ = accRepo.GetByID(ctx, errorAcc.ID)
+	if errCheck.Status != domain.AccountStatusActive {
+		t.Errorf("error account should recover after successful authenticated poll, got: %s", errCheck.Status)
 	}
 }
 

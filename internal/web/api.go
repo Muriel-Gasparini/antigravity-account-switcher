@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -581,18 +582,54 @@ func writeErrorJSON(w http.ResponseWriter, statusCode int, message string, err e
 	})
 }
 
+// PeerSyncSummary exposes non-secret peer_sync metadata in GET/POST /api/config.
+type PeerSyncSummary struct {
+	Listen       string   `json:"listen"`
+	Peers        []string `json:"peers"`
+	PullInterval string   `json:"pull_interval,omitempty"`
+}
+
 // ConfigResponse represents the response payload for GET /api/config.
 type ConfigResponse struct {
-	ModelPrimary             string `json:"model_primary"`
-	ModelSecondary           string `json:"model_secondary"`
-	FallbackSecondaryEnabled bool   `json:"fallback_secondary_enabled"`
+	ModelPrimary             string                `json:"model_primary"`
+	ModelSecondary           string                `json:"model_secondary"`
+	FallbackSecondaryEnabled bool                  `json:"fallback_secondary_enabled"`
+	FallbackRules            []config.FallbackRule `json:"fallback_rules,omitempty"`
+	AccountPriority          []string              `json:"account_priority,omitempty"`
+	ContinueWith             []string              `json:"continue_with,omitempty"`
+	ForcePrimary             *bool                 `json:"force_primary,omitempty"`
+	PeerSync                 *PeerSyncSummary      `json:"peer_sync,omitempty"`
 }
 
 // ConfigUpdateRequest represents the payload for POST /api/config.
 type ConfigUpdateRequest struct {
-	ModelPrimary             *string `json:"model_primary,omitempty"`
-	ModelSecondary           *string `json:"model_secondary,omitempty"`
-	FallbackSecondaryEnabled *bool   `json:"fallback_secondary_enabled,omitempty"`
+	ModelPrimary             *string                `json:"model_primary,omitempty"`
+	ModelSecondary           *string                `json:"model_secondary,omitempty"`
+	FallbackSecondaryEnabled *bool                  `json:"fallback_secondary_enabled,omitempty"`
+	FallbackRules            *[]config.FallbackRule `json:"fallback_rules,omitempty"`
+	AccountPriority          *[]string              `json:"account_priority,omitempty"`
+	ContinueWith             *[]string              `json:"continue_with,omitempty"`
+	ForcePrimary             *bool                  `json:"force_primary,omitempty"`
+}
+
+func buildConfigResponse(cfg *config.Config) ConfigResponse {
+	resp := ConfigResponse{
+		ModelPrimary:             cfg.ModelPrimary,
+		ModelSecondary:           cfg.ModelSecondary,
+		FallbackSecondaryEnabled: cfg.FallbackSecondaryEnabled,
+		FallbackRules:            cfg.FallbackRules,
+		AccountPriority:          cfg.AccountPriority,
+		ContinueWith:             cfg.ContinueWith,
+		ForcePrimary:             cfg.ForcePrimary,
+	}
+	if cfg.PeerSync != nil {
+		resp.PeerSync = &PeerSyncSummary{
+			Listen:       cfg.PeerSync.Listen,
+			Peers:        cfg.PeerSync.Peers,
+			PullInterval: cfg.PeerSync.PullInterval,
+		}
+	}
+	return resp
 }
 
 // HandleConfig serves GET and POST /api/config.
@@ -608,34 +645,35 @@ func (a *APIHandler) HandleConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *APIHandler) getConfig(w http.ResponseWriter, _ *http.Request) {
-	a.cfgMu.RLock()
-	var primary, secondary string
-	var enabled bool
-	if a.appConfig != nil {
-		primary = a.appConfig.ModelPrimary
-		secondary = a.appConfig.ModelSecondary
-		enabled = a.appConfig.FallbackSecondaryEnabled
-	}
-	a.cfgMu.RUnlock()
-
-	if primary == "" {
-		if diskCfg, err := config.Load(); err == nil && diskCfg != nil {
-			primary = diskCfg.ModelPrimary
-			secondary = diskCfg.ModelSecondary
-			enabled = diskCfg.FallbackSecondaryEnabled
-		} else {
-			def := config.DefaultConfig()
-			primary = def.ModelPrimary
-			secondary = def.ModelSecondary
-			enabled = def.FallbackSecondaryEnabled
+	var cfgSnapshot *config.Config
+	if _, statErr := os.Stat(config.ConfigFilePath()); statErr == nil {
+		if diskCfg, err := config.LoadDiskConfig(); err == nil && diskCfg != nil {
+			cfgSnapshot = diskCfg
 		}
 	}
 
-	writeJSON(w, http.StatusOK, ConfigResponse{
-		ModelPrimary:             primary,
-		ModelSecondary:           secondary,
-		FallbackSecondaryEnabled: enabled,
-	})
+	a.cfgMu.RLock()
+	if cfgSnapshot == nil && a.appConfig != nil {
+		cfgSnapshot = a.appConfig
+	}
+	if cfgSnapshot == nil {
+		if diskCfg, err := config.Load(); err == nil && diskCfg != nil {
+			cfgSnapshot = diskCfg
+		} else {
+			cfgSnapshot = config.DefaultConfig()
+		}
+	} else if a.appConfig != nil {
+		if cfgSnapshot.ModelPrimary == "" {
+			cfgSnapshot.ModelPrimary = a.appConfig.ModelPrimary
+		}
+		if cfgSnapshot.ModelSecondary == "" {
+			cfgSnapshot.ModelSecondary = a.appConfig.ModelSecondary
+		}
+	}
+	resp := buildConfigResponse(cfgSnapshot)
+	a.cfgMu.RUnlock()
+
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (a *APIHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
@@ -647,17 +685,23 @@ func (a *APIHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.cfgMu.Lock()
-	var currentCfg *config.Config
-	if a.appConfig != nil {
-		currentCfg = a.appConfig
+	// Always start from the config as it is on disk right now, so saving from the dashboard never wipes
+	// edits made to config.json (rules, priority, peer sync...) after this process started.
+	// Without a config.json the running settings (flags, environment) are the truth: LoadDiskConfig would
+	// return bare defaults and drop them.
+	var base *config.Config
+	_, statErr := os.Stat(config.ConfigFilePath())
+	if disk, err := config.LoadDiskConfig(); statErr == nil && err == nil && disk != nil {
+		base = disk
+	} else if a.appConfig != nil {
+		base = a.appConfig
 	} else {
-		loaded, err := config.Load()
-		if err != nil || loaded == nil {
-			loaded = config.DefaultConfig()
-		}
-		currentCfg = loaded
-		a.appConfig = loaded
+		base = config.DefaultConfig()
 	}
+	// Edit a copy: the running config only changes once the update is valid and saved. (Fields set below are
+	// replaced wholesale, never modified in place, so a shallow copy is enough.)
+	working := *base
+	currentCfg := &working
 
 	if req.ModelPrimary != nil {
 		if trimmed := strings.TrimSpace(*req.ModelPrimary); trimmed != "" {
@@ -671,6 +715,19 @@ func (a *APIHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.FallbackSecondaryEnabled != nil {
 		currentCfg.FallbackSecondaryEnabled = *req.FallbackSecondaryEnabled
+	}
+	if req.FallbackRules != nil {
+		currentCfg.FallbackRules = *req.FallbackRules
+	}
+	if req.AccountPriority != nil {
+		currentCfg.AccountPriority = *req.AccountPriority
+	}
+	if req.ContinueWith != nil {
+		currentCfg.ContinueWith = *req.ContinueWith
+	}
+	if req.ForcePrimary != nil {
+		val := *req.ForcePrimary
+		currentCfg.ForcePrimary = &val
 	}
 
 	if err := currentCfg.Validate(); err != nil {
@@ -695,7 +752,12 @@ func (a *APIHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	_ = config.Save(currentCfg)
+	if err := config.Save(currentCfg); err != nil {
+		a.cfgMu.Unlock()
+		writeErrorJSON(w, http.StatusInternalServerError, "could not save configuration", err)
+		return
+	}
+	a.appConfig = currentCfg
 
 	if a.fallbackConfigSetter != nil {
 		a.fallbackConfigSetter.SetFallbackConfig(
@@ -703,13 +765,17 @@ func (a *APIHandler) updateConfig(w http.ResponseWriter, r *http.Request) {
 			currentCfg.ModelSecondary,
 			currentCfg.FallbackSecondaryEnabled,
 		)
+		if ruleSetter, ok := a.fallbackConfigSetter.(interface{ SetFallbackRules([]config.FallbackRule) }); ok && req.FallbackRules != nil {
+			ruleSetter.SetFallbackRules(currentCfg.FallbackRules)
+		}
+		if routing, ok := a.fallbackConfigSetter.(interface {
+			SetRouting(accountPriority, continueWith []string, forcePrimary bool)
+		}); ok && (req.AccountPriority != nil || req.ContinueWith != nil || req.ForcePrimary != nil) {
+			routing.SetRouting(currentCfg.AccountPriority, currentCfg.ContinueWith, currentCfg.ForcePrimaryEnabled())
+		}
 	}
 
-	resp := ConfigResponse{
-		ModelPrimary:             currentCfg.ModelPrimary,
-		ModelSecondary:           currentCfg.ModelSecondary,
-		FallbackSecondaryEnabled: currentCfg.FallbackSecondaryEnabled,
-	}
+	resp := buildConfigResponse(currentCfg)
 	broadcaster := a.broadcaster
 	a.cfgMu.Unlock()
 

@@ -54,10 +54,35 @@ type Config struct {
 	EventBroadcaster  domain.EventBroadcaster
 	EventRepo         domain.EventRepository
 	FailoverEngine    *FailoverEngine
+	// OnModelSwap is called when a request succeeded on a different model than the client asked for.
+	OnModelSwap func(requested, served string)
+	// AIStudio serves Gemini models through Gemini API keys once no pool account can (nil = disabled).
+	AIStudio *AIStudio
+	// FailoverBudget caps how long one request may keep failing over before the last upstream error is
+	// returned (each failed attempt can take seconds; endless chains make clients look "stuck").
+	FailoverBudget time.Duration
+}
+
+// DefaultFailoverBudget is the default per-request failover time budget.
+const DefaultFailoverBudget = 2 * time.Minute
+
+// WithFailoverBudget overrides the per-request failover time budget (<= 0 disables it).
+func WithFailoverBudget(d time.Duration) Option {
+	return func(c *Config) { c.FailoverBudget = d }
+}
+
+// WithModelSwapHook registers a callback for requests served by a different model than requested.
+func WithModelSwapHook(fn func(requested, served string)) Option {
+	return func(c *Config) { c.OnModelSwap = fn }
 }
 
 // Option configures ProxyHandler behavior.
 type Option func(*Config)
+
+// WithAIStudio enables AI Studio (Gemini API keys) as the last stop for each Gemini model before a downgrade.
+func WithAIStudio(a *AIStudio) Option {
+	return func(c *Config) { c.AIStudio = a }
+}
 
 // WithTokenRefresher injects a TokenRefresher for proactive and reactive token renewal.
 func WithTokenRefresher(refresher TokenRefresher) Option {
@@ -189,6 +214,7 @@ func NewProxyHandler(accountRepo domain.AccountRepository, opts ...Option) (*Pro
 		MaxRetries:        DefaultMaxRetries,
 		MaxBodyBytes:      DefaultMaxBodyBytes,
 		TokenExpiryMargin: DefaultTokenMargin,
+		FailoverBudget:    DefaultFailoverBudget,
 	}
 
 	for _, opt := range opts {
@@ -481,6 +507,18 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rec := &statusRecorder{ResponseWriter: w}
+	w = rec
+	trace := &requestTrace{start: time.Now(), path: r.URL.Path}
+	defer func() {
+		trace.log(rec.status)
+		// Notify only about fallbacks (unavailability), not about a configured force_primary rewrite.
+		if base := trace.chainStart(); h.cfg.OnModelSwap != nil && rec.status == http.StatusOK && base != "" && trace.model != "" &&
+			NormalizeModelName(base) != NormalizeModelName(trace.model) {
+			h.cfg.OnModelSwap(base, trace.model)
+		}
+	}()
+
 	// Reconcile fallback configuration with environment variables if set
 	h.syncFallbackConfigFromEnv()
 
@@ -488,6 +526,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	buffered, err := NewBufferedRequestWithLimit(r, h.cfg.MaxBodyBytes)
 	if err != nil {
 		if errors.Is(err, ErrRequestBodyTooLarge) {
+			logBodyTooLarge(r.URL.Path, r.ContentLength, h.cfg.MaxBodyBytes)
 			w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			_, _ = w.Write([]byte(`{"error":{"code":413,"message":"request body exceeds maximum allowed size","status":"INVALID_ARGUMENT"}}`))
@@ -506,6 +545,9 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isExplicitForwardToOther := r.URL.Host != "" && !strings.Contains(r.URL.Host, "cloudcode")
 
 	isCloudCode := !isExplicitForwardToOther
+	if isExplicitForwardToOther {
+		trace.host = r.URL.Host
+	}
 
 	var currentAcc *domain.Account
 	isPassThrough := false
@@ -524,6 +566,17 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "" {
 					isPassThrough = true
 				} else {
+					// AI Studio does not need a pool account: let it serve before giving up.
+					if m, _, _ := ExtractModelFromRequest(r, buffered.Bytes()); m != "" && h.cfg.AIStudio != nil {
+						steps := h.aiStudioSteps(m, m, "")
+						if steps == nil && h.cfg.AIStudio.Supports(m) {
+							steps = []string{m}
+						}
+						trace.requested = m
+						if h.tryAIStudio(ctx, w, r.URL.Path, buffered.Bytes(), trace, map[string]bool{}, steps) {
+							return
+						}
+					}
 					w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 					w.WriteHeader(http.StatusServiceUnavailable)
 					_, _ = w.Write([]byte(`{"error":{"code":503,"message":"no active or available Google account","status":"UNAVAILABLE"}}`))
@@ -542,6 +595,8 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	origPath := r.URL.Path
 	origQuery := r.URL.RawQuery
 	origBody := buffered.Bytes()
+	aiTried := map[string]bool{}
+	trace.requested = origModel // what the client asked for (kept even if force_primary rewrites it below)
 
 	currentModel := origModel
 	currentPath := origPath
@@ -556,6 +611,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.failoverEngine.mu.RUnlock()
 
 		if primary != "" && origModel != "" &&
+			h.failoverEngine.shouldForcePrimary(origModel) &&
 			NormalizeModelName(origModel) != NormalizeModelName(primary) &&
 			(secondary == "" || NormalizeModelName(origModel) != NormalizeModelName(secondary)) {
 			buffered = h.rewriteRequestModel(r, buffered, primary)
@@ -564,11 +620,46 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			currentPath = r.URL.Path
 			currentQuery = r.URL.RawQuery
 			currentBody = buffered.Bytes()
+			// Retries on other accounts start over from the forced request, not from what the client sent.
+			origPath, origQuery, origBody = currentPath, currentQuery, currentBody
+		}
+	}
+	// Set before any AI Studio shortcut below, so the swap notice compares against the forced primary.
+	trace.planned = origModel
+
+	// Priority / rule routing: pick the preferred account that can serve this model (returning to
+	// higher-priority accounts as soon as they have capacity) and apply an already-active fallback rule.
+	// Model-less calls (model list, tier lookup) are routed to the preferred account as well, so the IDE
+	// sees the best tier available.
+	if isCloudCode && !isPassThrough && currentAcc != nil && h.failoverEngine != nil {
+		if origModel == "" && IsCatalogPath(r.URL.Path) {
+			currentAcc = h.failoverEngine.CatalogAccount(ctx, currentAcc)
+		} else if routeAcc, tgt := h.failoverEngine.PickAccount(ctx, currentAcc, origModel); routeAcc == nil && origModel != "" {
+			// Only accounts that may not use this (paid-only) model are left.
+			if h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, origModel, "")) {
+				return
+			}
+			writePoolExhausted(w, origModel)
+			return
+		} else if routeAcc != nil {
+			currentAcc = routeAcc
+			if tgt != "" && origModel != "" {
+				// No pool account can serve the requested model: let AI Studio try it (and any Gemini model
+				// before tgt in the chain) before downgrading.
+				if h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, origModel, tgt)) {
+					return
+				}
+				buffered = h.rewriteRequestModel(r, buffered, tgt)
+				currentModel = tgt
+				currentPath = r.URL.Path
+				currentQuery = r.URL.RawQuery
+				currentBody = buffered.Bytes()
+			}
 		}
 	}
 
 	// Predictive fallback check before initial upstream dispatch
-	if isCloudCode && !isPassThrough && currentAcc != nil && origModel != "" {
+	if isCloudCode && !isPassThrough && currentAcc != nil && origModel != "" && currentModel == origModel {
 		newBuffered, targetModel, rewritten := h.applyPredictiveFallback(ctx, currentAcc, r, buffered)
 		if rewritten {
 			buffered = newBuffered
@@ -610,10 +701,12 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		maxAttempts = 0 // Pass-through doesn't rotate accounts
 	}
 
+	ctx = WithOriginalModel(ctx, origModel)
 	for attempt := 0; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
 			return
 		}
+		trace.at(currentAcc, currentModel, attempt)
 
 		// Proactively refresh access token if expired or near expiration window
 		if !isPassThrough && currentAcc != nil && currentAcc.IsTokenExpired(h.cfg.TokenExpiryMargin) && h.tokenRefresher != nil && currentAcc.RefreshToken != "" {
@@ -709,6 +802,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = h.accountRepo.UpdateToken(ctx, currentAcc.ID, newAccess, newExpiry)
 				currentAcc.AccessToken = newAccess
 				currentAcc.TokenExpiry = newExpiry
+				trace.retry("401-token-refresh")
 				continue // Retry upstream request with renewed token
 			}
 		}
@@ -717,12 +811,33 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !isPassThrough && currentAcc != nil {
 			var bodyBytes []byte
 			isExhausted := false
+			exhaustKind := KindQuota
 
-			if resp.StatusCode == http.StatusTooManyRequests {
+			if resp.StatusCode == http.StatusServiceUnavailable && h.failoverEngine != nil && h.failoverEngine.routingEnabled() {
+				// 503 "No capacity available for model X": the model is unavailable to this account right now.
+				bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+				if IsCapacityResponse(resp.StatusCode, bodyBytes) {
+					isExhausted = true
+					exhaustKind = KindCapacity
+				} else {
+					defer resp.Body.Close()
+					copyResponseHeaders(w.Header(), resp.Header)
+					w.WriteHeader(resp.StatusCode)
+					if len(bodyBytes) > 0 {
+						_, _ = w.Write(bodyBytes)
+					}
+					_, _ = io.Copy(w, resp.Body)
+					if flusher, ok := w.(http.Flusher); ok {
+						flusher.Flush()
+					}
+					return
+				}
+			} else if resp.StatusCode == http.StatusTooManyRequests {
 				bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 				isExhausted = true
 			} else if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound {
 				bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+				logUpstreamError(resp.StatusCode, currentModel, currentAcc.Email, bodyBytes)
 				isThoughtSigErr := bytes.Contains(bodyBytes, []byte("Corrupted thought signature")) ||
 					bytes.Contains(bodyBytes, []byte("thought_signature")) ||
 					bytes.Contains(bodyBytes, []byte("thoughtSignature")) ||
@@ -744,18 +859,30 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 								Timestamp: time.Now().UTC(),
 							})
 						}
+						trace.retry(fmt.Sprintf("%d-thought-signature", resp.StatusCode))
 						continue // Retry upstream with sanitized payload
 					}
 				}
 
-				// If thought signature error persists or cross-model error occurred, trigger failover/rotation
-				if isThoughtSigErr || currentModel != origModel {
+				// A NOT_FOUND means this account is not entitled to the model. Classify it first, so the block
+				// stays on this model (not the whole family) even when the request was already rewritten.
+				if resp.StatusCode == http.StatusNotFound && currentModel != "" && h.failoverEngine != nil &&
+					h.failoverEngine.routingEnabled() && bytes.Contains(bodyBytes, []byte("NOT_FOUND")) {
+					isExhausted = true
+					exhaustKind = KindUnavailable
+				} else if isThoughtSigErr || currentModel != origModel {
+					// Thought signature error persists or a rewritten request failed: fail over.
 					isExhausted = true
 				}
 			} else if resp.StatusCode == http.StatusForbidden {
 				bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 				if IsExhaustionResponse(resp.StatusCode, bodyBytes) {
 					isExhausted = true
+				} else if h.failoverEngine != nil && h.failoverEngine.routingEnabled() && IsVerificationRequired(resp.StatusCode, bodyBytes) {
+					// This pool account needs a Google verification: use another account instead of
+					// showing the user a prompt for an account they are not signed in with.
+					isExhausted = true
+					exhaustKind = KindNeedsVerification
 				} else {
 					// Non-quota 403 Forbidden passthrough: stream prefix + rest of body without truncating
 					defer resp.Body.Close()
@@ -773,6 +900,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if isExhausted {
+				trace.retry(fmt.Sprintf("%d-%s", resp.StatusCode, exhaustKind))
 				lastRespStatusCode = resp.StatusCode
 				lastRespHeader = resp.Header.Clone()
 				lastErrBody = bodyBytes
@@ -795,9 +923,29 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					_ = resp.Body.Close()
 				}
 
+				if h.failoverEngine != nil && h.cfg.FailoverBudget > 0 && time.Since(trace.start) > h.cfg.FailoverBudget {
+					// Out of time: still record what failed (so the next request avoids it), then answer now.
+					// Out of time: remember what failed (so the next request avoids it) but start no other attempt.
+					h.failoverEngine.RecordExhaustion(ctx, currentAcc, currentModel, exhaustKind)
+					forwardTerminal()
+					return
+				}
 				if h.failoverEngine != nil {
-					action, targetModel, nextAcc, failoverErr := h.failoverEngine.HandleExhaustion(ctx, currentAcc, currentModel)
+					action, targetModel, nextAcc, failoverErr := h.failoverEngine.HandleExhaustionKind(ctx, currentAcc, currentModel, exhaustKind)
 					if failoverErr != nil || nextAcc == nil {
+						if h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, currentModel, "")) {
+							discardAndClose()
+							return
+						}
+						if exhaustKind == KindUnavailable && h.failoverEngine.routingEnabled() {
+							// The pool ran out and the last try was on an account that does not offer the model
+							// at all. Google's "entity not found" would read as a broken model, so report what
+							// actually happened: every account that offers it is out of quota.
+							_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512*1024))
+							_ = resp.Body.Close()
+							writePoolExhausted(w, currentModel)
+							return
+						}
 						// Entire account pool is exhausted! Forward upstream 429 response verbatim
 						forwardTerminal()
 						return
@@ -806,6 +954,10 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					switch action {
 					case ActionFallbackSecondary:
 						discardAndClose()
+						if !strings.EqualFold(NormalizeModelName(targetModel), NormalizeModelName(currentModel)) &&
+							h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, currentModel, targetModel)) {
+							return
+						}
 						// Intra-account fallback: rewrite to secondary model on SAME account
 						currentModel = targetModel
 						currentPath = RewriteModelInPath(origPath, targetModel)
@@ -875,6 +1027,33 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		// Quota-bearing answers (model list limits, quota summary) are rewritten to describe the whole
+		// pool, so the client does not refuse to send just because one account is out of quota.
+		if resp.StatusCode == http.StatusOK && h.failoverEngine != nil && !isPassThrough &&
+			IsQuotaViewPath(currentPath) && h.failoverEngine.routingEnabled() {
+			raw, decoded, ok := readQuotaViewBody(resp)
+			copyResponseHeaders(w.Header(), resp.Header)
+			if !ok {
+				// Not rewritable (unknown encoding / oversized): pass through untouched.
+				w.WriteHeader(resp.StatusCode)
+				_, _ = w.Write(raw)
+				_, _ = io.Copy(w, resp.Body)
+				_ = resp.Body.Close()
+				return
+			}
+			_ = resp.Body.Close()
+			var fromID string
+			if currentAcc != nil {
+				fromID = currentAcc.ID
+			}
+			out := h.failoverEngine.PoolQuotaViewFrom(ctx, currentPath, decoded, fromID)
+			w.Header().Del("Content-Encoding")
+			w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(out)
+			return
+		}
+
 		// Non-exhausted upstream response (e.g. 200 OK, 400, 500)
 		copyResponseHeaders(w.Header(), resp.Header)
 
@@ -899,7 +1078,15 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Max retries exceeded
+	// Max retries exceeded. AI Studio may serve the models the pool already tried, but not a planned target the
+	// pool never got to try (currentModel can be ahead of the last attempt).
+	upTo := ""
+	if !strings.EqualFold(NormalizeModelName(currentModel), NormalizeModelName(trace.model)) {
+		upTo = currentModel
+	}
+	if lastRespStatusCode > 0 && h.tryAIStudio(ctx, w, r.URL.Path, origBody, trace, aiTried, h.aiStudioSteps(origModel, trace.model, upTo)) {
+		return
+	}
 	if lastRespStatusCode > 0 {
 		if lastRespHeader != nil {
 			copyResponseHeaders(w.Header(), lastRespHeader)
@@ -913,4 +1100,66 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Error(w, "maximum upstream retries exceeded", http.StatusServiceUnavailable)
+}
+
+// aiStudioSteps lists the models AI Studio may try for a request that asked for orig: the models of orig's
+// serve chain from `from` (inclusive) up to `to` (exclusive, "" = to the end) that AI Studio can serve.
+func (h *ProxyHandler) aiStudioSteps(orig, from, to string) []string {
+	if h.cfg.AIStudio == nil || h.failoverEngine == nil || orig == "" || from == "" {
+		return nil
+	}
+	chain := h.failoverEngine.ServeChain(orig)
+	start := -1
+	for i, m := range chain {
+		if strings.EqualFold(NormalizeModelName(m), NormalizeModelName(from)) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		chain, start = []string{from}, 0
+	}
+	var out []string
+	for _, m := range chain[start:] {
+		if to != "" && strings.EqualFold(NormalizeModelName(m), NormalizeModelName(to)) {
+			break
+		}
+		if h.cfg.AIStudio.Supports(m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// tryAIStudio serves the request through AI Studio with the first of models that works. Each model is tried at
+// most once per request. Returns true when the answer has been written.
+func (h *ProxyHandler) tryAIStudio(ctx context.Context, w http.ResponseWriter, path string, body []byte, trace *requestTrace, tried map[string]bool, models []string) bool {
+	if h.cfg.AIStudio == nil || len(models) == 0 || !strings.Contains(path, "enerateContent") {
+		return false
+	}
+	for _, m := range models {
+		key := strings.ToLower(NormalizeModelName(m))
+		if tried[key] {
+			continue
+		}
+		tried[key] = true
+		served, keyName, err := h.cfg.AIStudio.Serve(ctx, w, path, body, m, AIStudioRelay{
+			Stream: func(w http.ResponseWriter, stream io.Reader) {
+				_ = StreamAndInterceptSSE(ctx, w, stream, AIStudioAccountID, path, h.metricsRepo, h.eventBroadcaster)
+			},
+			Unary: func(wrapped []byte) {
+				usage, version := parseSSEData(wrapped)
+				RecordUsage(AIStudioAccountID, path, usage, version, h.metricsRepo, h.eventBroadcaster)
+			},
+		})
+		if served {
+			trace.account = "aistudio:" + keyName
+			trace.model = m
+			return true
+		}
+		if err != nil {
+			return false
+		}
+	}
+	return false
 }

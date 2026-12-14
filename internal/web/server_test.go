@@ -903,3 +903,190 @@ func TestServer_ModelsAPI(t *testing.T) {
 		t.Errorf("expected 405 Method Not Allowed for POST /api/models, got %d", respPost.StatusCode)
 	}
 }
+
+func TestServer_ConfigSavePreservesEditsMadeAfterStart(t *testing.T) {
+	_, accRepo, quotaRepo, _, metricsSvc, broadcaster, eventRepo := setupTestWeb(t)
+	started := &config.Config{Port: 8080, ModelPrimary: "gemini-2.5-pro", ModelSecondary: "gemini-2.5-flash"}
+	server, err := NewServer(accRepo, quotaRepo, metricsSvc, broadcaster, eventRepo, nil, WithConfig(started))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Someone edits config.json while the pool runs.
+	edited := *started
+	edited.FallbackRules = []config.FallbackRule{{Match: "neon", Target: "claude-opus-5-5-medium"}}
+	edited.AccountPriority = []string{"a@x"}
+	if err := config.Save(&edited); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+	resp, err := http.Post(ts.URL+"/api/config", "application/json", strings.NewReader(`{"model_secondary":"gemini-3-flash"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/config: %v %v", err, resp)
+	}
+	resp.Body.Close()
+	disk, err := config.LoadDiskConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disk.ModelSecondary != "gemini-3-flash" || len(disk.FallbackRules) != 1 || len(disk.AccountPriority) != 1 {
+		t.Fatalf("dashboard save must merge into the on-disk config, got %+v", disk)
+	}
+}
+
+func TestServer_ConfigFallbackRulesAndPeerSyncRedaction(t *testing.T) {
+	_, accRepo, quotaRepo, _, metricsSvc, broadcaster, eventRepo := setupTestWeb(t)
+	cfg := &config.Config{
+		Port:           1831,
+		ModelPrimary:   "gemini-pro-orchestrator-neon",
+		ModelSecondary: "claude-sonnet-5-5-high",
+		FallbackRules: []config.FallbackRule{
+			{Match: "hydrogen", Target: "claude-sonnet-5-5-medium"},
+		},
+		AccountPriority: []string{"primary@example.com"},
+		ContinueWith:    []string{"gemini-4-hydrogen-high"},
+		PeerSync: &config.PeerSyncConfig{
+			Listen:       "192.0.2.10:1839",
+			Token:        "super-secret-peer-token-value",
+			Peers:        []string{"http://192.0.2.20:1839"},
+			PullInterval: "15s",
+		},
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(accRepo, quotaRepo, metricsSvc, broadcaster, eventRepo, nil, WithConfig(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(body), "super-secret-peer-token-value") {
+		t.Fatalf("GET /api/config leaked peer_sync.token")
+	}
+	var got ConfigResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.FallbackRules) != 1 || got.FallbackRules[0].Match != "hydrogen" || got.PeerSync == nil || got.PeerSync.Listen != "192.0.2.10:1839" {
+		t.Fatalf("unexpected extended config response: %+v", got)
+	}
+}
+
+func TestServer_ForwardProxyURLHostRouting(t *testing.T) {
+	_, accRepo, quotaRepo, _, metricsSvc, broadcaster, eventRepo := setupTestWeb(t)
+	proxyCalled := false
+	proxyStub := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyCalled = true
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("proxied:" + r.URL.Host + r.URL.Path))
+	})
+	server, err := NewServer(accRepo, quotaRepo, metricsSvc, broadcaster, eventRepo, nil, WithProxyHandler(proxyStub))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://192.0.2.20:6769/api/status", nil)
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if !proxyCalled || rec.Code != http.StatusAccepted {
+		t.Fatalf("expected forward proxy GET with URL.Host to route to proxyHandler, called=%t code=%d", proxyCalled, rec.Code)
+	}
+}
+
+type routingSetter struct {
+	mockFallbackSetter
+	priority, cont []string
+	force          bool
+	routed         int
+}
+
+func (r *routingSetter) SetRouting(p, c []string, force bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.priority, r.cont, r.force = p, c, force
+	r.routed++
+}
+
+func TestServer_ConfigWithoutFileKeepsRunningSettings(t *testing.T) {
+	_, accRepo, quotaRepo, _, metricsSvc, broadcaster, eventRepo := setupTestWeb(t)
+	started := &config.Config{Port: 8080, ModelPrimary: "gemini-2.5-flash", ModelSecondary: "gemini-2.5-pro"}
+	server, err := NewServer(accRepo, quotaRepo, metricsSvc, broadcaster, eventRepo, nil, WithConfig(started))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+	resp, err := http.Post(ts.URL+"/api/config", "application/json", strings.NewReader(`{"model_secondary":"gemini-3-flash"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/config: %v %v", err, resp)
+	}
+	var got ConfigResponse
+	_ = json.NewDecoder(resp.Body).Decode(&got)
+	resp.Body.Close()
+	if got.ModelPrimary != "gemini-2.5-flash" || got.ModelSecondary != "gemini-3-flash" {
+		t.Fatalf("with no config.json the running primary must be kept, got %+v", got)
+	}
+}
+
+func TestServer_ConfigAppliesRoutingFieldsToEngine(t *testing.T) {
+	_, accRepo, quotaRepo, _, metricsSvc, broadcaster, eventRepo := setupTestWeb(t)
+	setter := &routingSetter{}
+	server, err := NewServer(accRepo, quotaRepo, metricsSvc, broadcaster, eventRepo, nil,
+		WithConfig(&config.Config{Port: 8080, ModelPrimary: "gemini-2.5-pro", ModelSecondary: "gemini-2.5-flash"}),
+		WithFallbackConfigSetter(setter))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+	body := `{"account_priority":["a@x","b@x"],"continue_with":["claude-sonnet-5-5-high"],"force_primary":false}`
+	resp, err := http.Post(ts.URL+"/api/config", "application/json", strings.NewReader(body))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/config: %v %v", err, resp)
+	}
+	resp.Body.Close()
+	setter.mu.Lock()
+	defer setter.mu.Unlock()
+	if setter.routed != 1 || len(setter.priority) != 2 || len(setter.cont) != 1 || setter.force {
+		t.Fatalf("routing fields must reach the engine, got %+v", setter)
+	}
+}
+
+func TestServer_RejectedConfigLeavesRunningSettings(t *testing.T) {
+	_, accRepo, quotaRepo, _, metricsSvc, broadcaster, eventRepo := setupTestWeb(t)
+	started := &config.Config{Port: 8080, ModelPrimary: "gemini-2.5-flash", ModelSecondary: "gemini-2.5-pro"}
+	server, err := NewServer(accRepo, quotaRepo, metricsSvc, broadcaster, eventRepo, nil, WithConfig(started))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+	// Valid secondary, invalid rule: the whole update must be rejected, including the secondary.
+	body := `{"model_secondary":"gemini-3-flash","fallback_rules":[{"match":"","target":"x"}]}`
+	resp, err := http.Post(ts.URL+"/api/config", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("an invalid rule must be rejected, got %d", resp.StatusCode)
+	}
+	resp, err = http.Get(ts.URL + "/api/config")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got ConfigResponse
+	_ = json.NewDecoder(resp.Body).Decode(&got)
+	resp.Body.Close()
+	if got.ModelSecondary != "gemini-2.5-pro" || len(got.FallbackRules) != 0 {
+		t.Fatalf("a rejected update must not change the running settings, got %+v", got)
+	}
+}

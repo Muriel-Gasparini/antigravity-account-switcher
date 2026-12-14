@@ -733,3 +733,56 @@ func TestRewriteModelInBody_WordRequestInUserPromptNotFalselyAdapted(t *testing.
 		t.Errorf("expected verbatim single-allocation byte replacement:\nwant: %s\ngot:  %s", expected, string(rewritten))
 	}
 }
+
+func thinkingConfigOf(t *testing.T, body []byte) map[string]any {
+	t.Helper()
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	req := doc["request"].(map[string]any)
+	genCfg, ok := req["generationConfig"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	cfg, _ := genCfg["thinkingConfig"].(map[string]any)
+	return cfg
+}
+
+func TestRewriteModelInBody_ClaudeToGeminiTurnsThinkingOn(t *testing.T) {
+	cases := map[string]string{
+		"budget zero":    `"generationConfig":{"maxOutputTokens":64000,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":0}}`,
+		"claude budget":  `"generationConfig":{"maxOutputTokens":64000,"thinkingConfig":{"thinkingBudget":32000}}`,
+		"no thinking":    `"generationConfig":{"maxOutputTokens":64000}`,
+		"no gen config":  `"systemInstruction":{"parts":[{"text":"sys"}]}`,
+		"level and more": `"generationConfig":{"thinkingConfig":{"includeThoughts":false,"thinkingLevel":"LOW","thinkingBudget":1024}}`,
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(`{"model":"claude-opus-5-5-high","project":"p","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],` + cfg + `,"labels":{"used_claude":"true"}}}`)
+			out, err := proxy.RewriteModelInBody(body, "gemini-3-flash")
+			if err != nil {
+				t.Fatalf("rewrite: %v", err)
+			}
+			got := thinkingConfigOf(t, out)
+			if got == nil || got["includeThoughts"] != true || got["thinkingBudget"] != float64(-1) || len(got) != 2 {
+				t.Fatalf("thinkingConfig = %v, want includeThoughts=true thinkingBudget=-1 only", got)
+			}
+		})
+	}
+}
+
+func TestRewriteModelInBody_GeminiToGeminiKeepsThinking(t *testing.T) {
+	body := []byte(`{"model":"gemini-4-carbon-high","project":"p","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"labels":{"used_claude":"false"}}}`)
+	out, err := proxy.RewriteModelInBody(body, "gemini-3-flash")
+	if err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	got := thinkingConfigOf(t, out)
+	if got["thinkingLevel"] != "HIGH" || got["includeThoughts"] != true {
+		t.Fatalf("thinkingConfig = %v, want the original Gemini settings", got)
+	}
+	if _, has := got["thinkingBudget"]; has {
+		t.Fatalf("thinkingBudget added to a Gemini request: %v", got)
+	}
+}

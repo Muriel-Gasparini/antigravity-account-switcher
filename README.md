@@ -206,6 +206,41 @@ When switching between model providers (e.g. Claude <-> Gemini) or continuing mu
 - It applies payload sanitization via structural visitors (`skip_thought_signature_validator` injection or HMAC thought block pruning) while preserving complete user chat history.
 - The request is instantly replayed in memory to Google Cloud Code PA, ensuring agent thinking continues seamlessly without crashing the editor or losing conversation context.
 
+### 4. Fallback Chains & Account Priority
+`fallback_rules` define, per requested model, what to try once no pool account can serve it. Rules match a substring of the model ID; `target` is tried first, then each model in `then`. `paid_only` restricts the rule to paid (Pro/Ultra) accounts.
+
+```json
+"account_priority": ["primary@example.com", "second@example.com"],
+"fallback_rules": [
+  {"match": "hydrogen", "target": "claude-sonnet-5-5-high"},
+  {"match": "neon",     "target": "gemini-4-hydrogen-high", "then": ["claude-sonnet-5-5-high"], "paid_only": true},
+  {"match": "carbon",   "target": "gemini-4-neon-high",     "then": ["claude-opus-5-5-high", "claude-sonnet-5-5-high"], "paid_only": true}
+]
+```
+
+- A request always stays on its original chain: if `carbon` falls back to `neon` and `neon` is out too, the next step is `carbon`'s next target, not `neon`'s own rule.
+- A fallback target that fails on one account is retried on the next eligible account before moving down the chain.
+- When the whole chain is exhausted the proxy answers `429` (never a misleading `404`).
+- `account_priority` orders accounts (emails or IDs); accounts not listed come after, by age.
+- `continue_with` lists last-resort models tried after a rule's chain. Like the rules, it only applies once `account_priority` or `fallback_rules` is set.
+
+### 5. AI Studio (Gemini API Keys) Backend
+Gemini API keys from Google AI Studio can serve Gemini models once every pool account is out, **before** any downgrade. For each model in a request's chain the order is: pool accounts → AI Studio → next model.
+
+```json
+"aistudio": {
+  "enabled": true,
+  "keys_file": "~/.config/antigravity-account-switcher/aistudio-keys.json",
+  "models": ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
+}
+```
+
+- `keys_file` is a JSON list of `{"name": "label", "key": "AIza..."}` objects; keep it `chmod 600`. Key values are never logged, only their labels.
+- Cloud Code requests are translated to the public `generativelanguage` API: internal fields are dropped, thinking is set from the model suffix (`-high` → `thinkingLevel: high`), thought signatures from other backends are stripped, and responses are re-wrapped in the Cloud Code envelope.
+- Keys are rotated round-robin. A key that returns `429` is parked for the `retryDelay` Google reports; invalid or billing-blocked keys (`401/402/403`) are parked for 6 hours. A `400` stops AI Studio for that request and the pool chain continues.
+- Usage served by AI Studio is recorded in token metrics under the source `aistudio`.
+- Free-tier keys may have a limit of 0 for some models; check the key's project tier in AI Studio.
+
 ---
 
 ## Configuration Reference
@@ -263,7 +298,7 @@ antigravity-account-switcher config set fallback_secondary_enabled true
 |   +--------------------+     +-------------------------------+   |
 |   |   Web Dashboard    |     |      In-Process Reverse Proxy |   |
 |   |  (HTML5/Tailwind)  |     | * Dynamic Bearer Token        |   |
-|   |  http://127.0.0.1  |     | * 100MB Replay Buffer         |   |
+|   |  http://127.0.0.1  |     | * 256MiB Replay Buffer        |   |
 |   +---------+----------+     | * RFC 7231 CONNECT Tunnel     |   |
 |             |                +---------------+---------------+   |
 |             v                                |                   |

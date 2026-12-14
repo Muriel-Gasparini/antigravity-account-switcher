@@ -91,6 +91,48 @@ CREATE TABLE IF NOT EXISTS proxy_events (
 CREATE INDEX IF NOT EXISTS idx_proxy_events_created_at ON proxy_events(created_at);
 `,
 	},
+	{
+		Version:     2,
+		Description: "token_metrics_any_source",
+		// Usage can come from backends that are not pool accounts (e.g. AI Studio API keys), so account_id no
+		// longer references accounts. A trigger keeps the old cascade: deleting an account deletes its metrics.
+		SQL: `
+CREATE TABLE token_metrics_v2 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    request_path TEXT NOT NULL DEFAULT '',
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    candidates_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_content_tokens INTEGER NOT NULL DEFAULT 0,
+    thoughts_tokens INTEGER NOT NULL DEFAULT 0,
+    timestamp DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO token_metrics_v2 (id, account_id, request_path, prompt_tokens, candidates_tokens, total_tokens, cached_content_tokens, thoughts_tokens, timestamp)
+    SELECT id, account_id, request_path, prompt_tokens, candidates_tokens, total_tokens, cached_content_tokens, thoughts_tokens, timestamp FROM token_metrics;
+DROP TABLE token_metrics;
+ALTER TABLE token_metrics_v2 RENAME TO token_metrics;
+CREATE INDEX IF NOT EXISTS idx_token_metrics_account_time ON token_metrics(account_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_token_metrics_timestamp ON token_metrics(timestamp);
+CREATE TRIGGER IF NOT EXISTS trg_accounts_delete_metrics AFTER DELETE ON accounts
+BEGIN
+    DELETE FROM token_metrics WHERE account_id = OLD.id;
+END;
+`,
+	},
+	{
+		Version:     3,
+		Description: "token_metrics_skip_deleted_accounts",
+		// Without the foreign key, a usage write that lands after its account was deleted would bring the
+		// account's metrics back. Drop such rows; only the known non-account source ('aistudio') is exempt.
+		SQL: `
+CREATE TRIGGER IF NOT EXISTS trg_token_metrics_known_source BEFORE INSERT ON token_metrics
+WHEN NEW.account_id <> 'aistudio' AND NOT EXISTS (SELECT 1 FROM accounts WHERE id = NEW.account_id)
+BEGIN
+    SELECT RAISE(IGNORE);
+END;
+`,
+	},
 }
 
 // Migrate applies all pending schema migrations to the database.

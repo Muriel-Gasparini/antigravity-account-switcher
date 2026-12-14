@@ -7,8 +7,10 @@ import (
 	"net/http"
 )
 
-// DefaultMaxBodyBytes is the default maximum request body size (32MB).
-const DefaultMaxBodyBytes = 32 * 1024 * 1024
+// DefaultMaxBodyBytes is the default maximum request body size (256MiB). Long Antigravity conversations
+// (screenshots, big tool outputs) exceed 32MB; Google decides what it accepts, the pool only needs a
+// safety cap against runaway memory use.
+const DefaultMaxBodyBytes = 256 * 1024 * 1024
 
 // ErrRequestBodyTooLarge is returned when the request body exceeds the configured maximum byte limit.
 var ErrRequestBodyTooLarge = errors.New("request body exceeds maximum allowed size")

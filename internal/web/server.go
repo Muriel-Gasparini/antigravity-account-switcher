@@ -154,6 +154,12 @@ func NewServer(
 
 // ServeHTTP routes incoming requests to API, Proxy, or Static UI assets.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// 0. Forward HTTP proxy requests (absolute-form URI or CONNECT tunnel) must bypass local API/static handlers
+	if s.proxyHandler != nil && (r.URL.Host != "" || r.Method == http.MethodConnect) {
+		s.proxyHandler.ServeHTTP(w, r)
+		return
+	}
+
 	path := r.URL.Path
 
 	// 1. API Endpoints
@@ -189,6 +195,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.api.HandleOAuthStart(w, r)
 		return
 	}
+	if path == ProxyHealthPath {
+		s.serveProxyHealth(w)
+		return
+	}
 
 	// 2. Cloud Code PA Reverse / Forward Proxy Interception
 	if s.proxyHandler != nil && s.isProxyRequest(r) {
@@ -200,7 +210,29 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.serveStatic(w, r)
 }
 
+// ProxyHealthPath answers whether this server forwards Cloud Code traffic. Launchers probe it before
+// pointing a client at a shared pool; a plain 200 (e.g. the dashboard's index.html) is not enough.
+const ProxyHealthPath = "/api/proxy/health"
+
+// ProxyHealthService identifies this program in the ProxyHealthPath answer.
+const ProxyHealthService = "antigravity-account-switcher"
+
+func (s *Server) serveProxyHealth(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	if s.proxyHandler == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"service":"` + ProxyHealthService + `","proxy":false}`))
+		return
+	}
+	_, _ = w.Write([]byte(`{"service":"` + ProxyHealthService + `","proxy":true}`))
+}
+
 func (s *Server) isProxyRequest(r *http.Request) bool {
+	if r.URL.Host != "" {
+		return true
+	}
+
 	// Google Cloud Code PA hosts
 	if strings.Contains(r.Host, "googleapis.com") {
 		return true

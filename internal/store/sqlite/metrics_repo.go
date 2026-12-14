@@ -43,7 +43,7 @@ func (r *MetricsRepository) Record(ctx context.Context, m *domain.TokenMetric) e
 		m.TotalTokens,
 		m.CachedContentTokens,
 		m.ThoughtsTokens,
-		m.Timestamp.Format(time.RFC3339),
+		m.Timestamp.UTC().Format(time.RFC3339),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to record token metric: %w", err)
@@ -77,7 +77,7 @@ func (r *MetricsRepository) GetSummary(ctx context.Context, accountID string, pe
 
 	sinceStr := ""
 	if !since.IsZero() {
-		sinceStr = since.Format(time.RFC3339)
+		sinceStr = since.UTC().Format(time.RFC3339)
 	}
 
 	query := `
@@ -129,7 +129,7 @@ func (r *MetricsRepository) GetAccountSummaries(ctx context.Context, period stri
 
 	sinceStr := ""
 	if !since.IsZero() {
-		sinceStr = since.Format(time.RFC3339)
+		sinceStr = since.UTC().Format(time.RFC3339)
 	}
 
 	query := `

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -18,7 +19,9 @@ import (
 	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/domain"
 	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/launcher"
 	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/metrics"
+	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/notify"
 	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/oauth"
+	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/peersync"
 	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/proxy"
 	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/quota"
 	"github.com/Muriel-Gasparini/antigravity-account-switcher/internal/store/sqlite"
@@ -180,12 +183,22 @@ func runServe(args []string) {
 	eventRepo := sqlite.NewEventRepository(db)
 
 	broadcaster := proxy.NewBroadcaster(100)
+	notifier := notify.New()
+	var syncer *peersync.Syncer
 	failoverEngine := proxy.NewFailoverEngine(
 		accRepo,
 		broadcaster,
 		eventRepo,
+		proxy.WithMarkListener(func(m proxy.SharedMark) {
+			syncer.Publish(peersync.Mark{Email: m.Email, Key: m.Key, Until: m.Until, Since: m.Since})
+		}),
 		proxy.WithQuotaRepository(quotaRepo),
 		proxy.WithModelFallback(cfg.ModelPrimary, cfg.ModelSecondary, cfg.FallbackSecondaryEnabled),
+		proxy.WithModelAvailability(quota.FetchAvailableModelsFromCloudCode),
+		proxy.WithFallbackRules(cfg.FallbackRules),
+		proxy.WithAccountPriority(cfg.AccountPriority),
+		proxy.WithContinueWith(cfg.ContinueWith),
+		proxy.WithForcePrimary(cfg.ForcePrimaryEnabled()),
 	)
 	oauthService := oauth.NewOAuthService(accRepo)
 
@@ -209,7 +222,12 @@ func runServe(args []string) {
 		proxy.WithEventBroadcaster(broadcaster),
 		proxy.WithEventRepository(eventRepo),
 		proxy.WithFailoverEngine(failoverEngine),
+		proxy.WithModelSwapHook(func(requested, served string) {
+			notifier.Once("swap:"+requested+">"+served, 15*time.Minute, "Model fallback",
+				requested+" is unavailable on every account; continuing with "+served+".")
+		}),
 		proxy.WithTokenRefresher(tokenRefresher),
+		proxy.WithAIStudio(aiStudioFromConfig(cfg)),
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error initializing reverse proxy: %v\n", err)
@@ -228,6 +246,32 @@ func runServe(args []string) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error initializing quota monitor: %v\n", err)
 		os.Exit(1)
+	}
+
+	go watchBrokenLogins(ctx, accRepo, notifier)
+
+	if ps := cfg.PeerSync; ps != nil && ps.Token != "" {
+		interval, _ := time.ParseDuration(ps.PullInterval)
+		sy, err := peersync.New(peersync.Config{
+			Listen:       ps.Listen,
+			Token:        ps.Token,
+			Peers:        ps.Peers,
+			PullInterval: interval,
+			Logf:         func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) },
+		}, markStore{failoverEngine})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: peer sync disabled: %v\n", err)
+		} else if err := sy.Start(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: peer sync disabled: %v\n", err)
+		} else {
+			syncer = sy
+			defer func() {
+				sCtx, c := context.WithTimeout(context.Background(), 2*time.Second)
+				defer c()
+				sy.Stop(sCtx)
+			}()
+			fmt.Printf("    Peer Sync:     listening on %s, peers %v\n", ps.Listen, ps.Peers)
+		}
 	}
 
 	if err := poller.Start(ctx); err != nil {
@@ -277,7 +321,7 @@ func runServe(args []string) {
 	<-ctx.Done()
 	fmt.Println("\nShutting down gracefully...")
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second) // let running streams finish
 	defer cancel()
 
 	_ = server.Stop(shutdownCtx)
@@ -558,6 +602,7 @@ func runLaunch(args []string) {
 	dbPath := fs.String("db", cfg.DBPath, "Path to SQLite database file")
 	targetURL := fs.String("target-url", cfg.UpstreamURL, "Google Cloud Code PA upstream target")
 	pollInterval := fs.Duration("poll-interval", defaultPollInterval, "Quota polling interval")
+	attach := fs.String("attach", cfg.ExternalProxy, "Attach to an already running switcher pool at this URL (e.g. http://127.0.0.1:1831) instead of starting a private proxy")
 
 	fallbackSecondary, modelPrimary, modelSecondary := addModelFlags(fs, cfg)
 
@@ -632,6 +677,7 @@ func runLaunch(args []string) {
 		launcher.WithTargetURL(*targetURL),
 		launcher.WithPollInterval(*pollInterval),
 		launcher.WithModelFallback(cfg.ModelPrimary, cfg.ModelSecondary, cfg.FallbackSecondaryEnabled),
+		launcher.WithExternalProxy(*attach),
 	)
 
 	if err != nil {
@@ -672,6 +718,19 @@ func executeConfig(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  model_primary:              %s\n", cfg.ModelPrimary)
 		fmt.Fprintf(stdout, "  model_secondary:            %s\n", cfg.ModelSecondary)
 		fmt.Fprintf(stdout, "  fallback_secondary_enabled: %t\n", cfg.FallbackSecondaryEnabled)
+		fmt.Fprintf(stdout, "  force_primary:              %t\n", cfg.ForcePrimaryEnabled())
+		if cfg.ExternalProxy != "" {
+			fmt.Fprintf(stdout, "  external_proxy:             %s\n", cfg.ExternalProxy)
+		}
+		if len(cfg.ContinueWith) > 0 {
+			fmt.Fprintf(stdout, "  continue_with:              %s\n", strings.Join(cfg.ContinueWith, " -> "))
+		}
+		for i, e := range cfg.AccountPriority {
+			fmt.Fprintf(stdout, "  account_priority[%d]:        %s\n", i, e)
+		}
+		for _, r := range cfg.FallbackRules {
+			fmt.Fprintf(stdout, "  fallback_rule:              %s -> %s\n", r.Match, strings.Join(append([]string{r.Target}, r.Then...), " -> "))
+		}
 		if cfg.ClientID != "" {
 			fmt.Fprintf(stdout, "  client_id:                  %s\n", cfg.ClientID)
 		}
@@ -715,6 +774,12 @@ func executeConfig(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, cfg.ModelSecondary)
 		case "fallback_secondary_enabled":
 			fmt.Fprintln(stdout, cfg.FallbackSecondaryEnabled)
+		case "external_proxy":
+			fmt.Fprintln(stdout, cfg.ExternalProxy)
+		case "force_primary":
+			fmt.Fprintln(stdout, cfg.ForcePrimaryEnabled())
+		case "account_priority":
+			fmt.Fprintln(stdout, strings.Join(cfg.AccountPriority, ","))
 		case "client_id":
 			fmt.Fprintln(stdout, cfg.ClientID)
 		case "client_secret":
@@ -788,6 +853,23 @@ func executeConfig(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			cfg.FallbackSecondaryEnabled = b
+		case "external_proxy":
+			cfg.ExternalProxy = strings.TrimRight(strings.TrimSpace(val), "/")
+		case "force_primary":
+			b, err := config.ParseBool(val)
+			if err != nil {
+				fmt.Fprintf(stderr, "Invalid boolean value for force_primary: %s\n", val)
+				return 1
+			}
+			cfg.ForcePrimary = &b
+		case "account_priority":
+			var list []string
+			for _, e := range strings.Split(val, ",") {
+				if e = strings.TrimSpace(e); e != "" {
+					list = append(list, e)
+				}
+			}
+			cfg.AccountPriority = list
 		case "client_id":
 			cfg.ClientID = strings.TrimSpace(val)
 		case "client_secret":
@@ -918,4 +1000,57 @@ func runRefreshQuotas(args []string) {
 			fmt.Printf("  • %-32s [%-6s]: %3d%% (reset: %s)\n", b.DisplayName, b.Window, pct, resetStr)
 		}
 	}
+}
+
+// markStore adapts the failover engine to the peersync.Store interface.
+type markStore struct{ e *proxy.FailoverEngine }
+
+func (m markStore) ExportMarks(ctx context.Context) []peersync.Mark {
+	in := m.e.ExportMarks(ctx)
+	out := make([]peersync.Mark, 0, len(in))
+	for _, x := range in {
+		out = append(out, peersync.Mark{Email: x.Email, Key: x.Key, Until: x.Until, Since: x.Since})
+	}
+	return out
+}
+
+func (m markStore) ImportMarks(ctx context.Context, marks []peersync.Mark) int {
+	in := make([]proxy.SharedMark, 0, len(marks))
+	for _, x := range marks {
+		in = append(in, proxy.SharedMark{Email: x.Email, Key: x.Key, Until: x.Until, Since: x.Since})
+	}
+	return m.e.ImportMarks(ctx, in)
+}
+
+// watchBrokenLogins reports accounts whose login stopped working (status "error": the refresh token was
+// rejected, e.g. after a password change). They need "add-account" again. Logged every 5 minutes while
+// broken; a desktop notification at most every 12 hours per account.
+func watchBrokenLogins(ctx context.Context, repo domain.AccountRepository, n *notify.Notifier) {
+	t := time.NewTicker(5 * time.Minute)
+	defer t.Stop()
+	for {
+		if accounts, err := repo.List(ctx); err == nil {
+			for _, a := range accounts {
+				if a != nil && a.Status == domain.AccountStatusError {
+					log.Printf("account %s cannot log in (status error); re-add it with: antigravity-account-switcher add-account", a.Email)
+					n.Once("broken:"+a.Email, 12*time.Hour, "Antigravity account needs login",
+						a.Email+" can no longer log in. Run: antigravity-account-switcher add-account")
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// aiStudioFromConfig builds the optional AI Studio backend (nil when not configured).
+func aiStudioFromConfig(cfg *config.Config) *proxy.AIStudio {
+	if cfg == nil || cfg.AIStudio == nil {
+		return nil
+	}
+	a := cfg.AIStudio
+	return proxy.AIStudioFromConfig(a.Enabled, a.KeysFile, a.Models, a.BaseURL)
 }

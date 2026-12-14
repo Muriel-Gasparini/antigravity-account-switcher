@@ -48,6 +48,10 @@ type Config struct {
 	TokenRefresher    TokenRefresher
 	EventBroadcaster  domain.EventBroadcaster
 	EventRepo         domain.EventRepository
+
+	// localQuota reads the active account's quota from the running IDE. Defaults to the local language
+	// server when polling the real Cloud Code endpoint.
+	localQuota func(ctx context.Context, accountID string) ([]*domain.QuotaBucket, error)
 }
 
 // Option configures Config.
@@ -128,6 +132,9 @@ func NewPoller(
 
 	for _, opt := range opts {
 		opt(&cfg)
+	}
+	if cfg.localQuota == nil && cfg.BaseURL == DefaultBaseURL {
+		cfg.localQuota = QueryLocalLanguageServer
 	}
 
 	client := cfg.HTTPClient
@@ -322,18 +329,23 @@ func (p *Poller) pollAccount(ctx context.Context, acc *domain.Account, now time.
 
 	// 2. Fetch quota summary
 	var buckets []*domain.QuotaBucket
-	if acc.IsActive && p.cfg.BaseURL == DefaultBaseURL {
-		if lsBuckets, lsErr := QueryLocalLanguageServer(ctx, acc.ID); lsErr == nil && len(lsBuckets) > 0 {
+	if acc.IsActive && p.cfg.localQuota != nil {
+		if lsBuckets, lsErr := p.cfg.localQuota(ctx, acc.ID); lsErr == nil && len(lsBuckets) > 0 {
 			buckets = lsBuckets
 		}
 	}
 
-	if len(buckets) == 0 {
-		b, err := p.fetchQuotaSummary(ctx, acc)
-		if err != nil {
+	// An account in error status still calls Cloud Code even when the IDE supplied buckets: only an
+	// authenticated answer of our own proves its login works again (step 3b).
+	authenticated := false
+	if len(buckets) == 0 || acc.Status == domain.AccountStatusError {
+		b, synthetic, err := p.fetchQuotaSummary(ctx, acc)
+		switch {
+		case err != nil && len(buckets) == 0:
 			return err
+		case err == nil && (len(buckets) == 0 || !synthetic):
+			buckets, authenticated = b, !synthetic
 		}
-		buckets = b
 	}
 
 	// 3. Upsert buckets to SQLite
@@ -342,6 +354,35 @@ func (p *Poller) pollAccount(ctx context.Context, acc *domain.Account, now time.
 		if err := p.quotaRepo.UpsertBuckets(ctx, buckets); err != nil {
 			return fmt.Errorf("failed to upsert quota buckets: %w", err)
 		}
+	}
+
+	// 3b. Auth self-healing: an account flagged as error (invalid_grant / 401) that just
+	// completed a successful token refresh and authenticated quota fetch is demonstrably
+	// healthy again. Without this, a single transient auth failure would leave the account
+	// permanently excluded from the pool.
+	// Buckets made up after a 403 (or read from the local IDE) do not prove our login works again.
+	if acc.Status == domain.AccountStatusError && authenticated && len(buckets) > 0 {
+		recovered := domain.AccountStatusActive
+		if !p.isAccountQuotaRestored(buckets, now) {
+			recovered = domain.AccountStatusExhausted
+		}
+		if err := p.accountRepo.UpdateStatus(ctx, acc.ID, recovered); err != nil {
+			return fmt.Errorf("failed to recover account from error status: %w", err)
+		}
+		acc.Status = recovered
+
+		p.emitEvent(&domain.ProxyEvent{
+			Type:      domain.EventTypeQuotaRestored,
+			AccountID: acc.ID,
+			Message:   fmt.Sprintf("Account %s recovered from error status after successful authenticated quota poll", acc.Email),
+			Details: map[string]any{
+				"account_id": acc.ID,
+				"email":      acc.Email,
+				"reason":     "auth_recovered",
+				"status":     string(recovered),
+			},
+			Timestamp: now,
+		})
 	}
 
 	// 4. Prong 2: Auto-restore check from fresh quota buckets
@@ -368,13 +409,15 @@ func (p *Poller) pollAccount(ctx context.Context, acc *domain.Account, now time.
 	return nil
 }
 
-func (p *Poller) fetchQuotaSummary(ctx context.Context, acc *domain.Account) ([]*domain.QuotaBucket, error) {
+// fetchQuotaSummary returns the account's quota buckets. synthetic is true when Google refused the quota API
+// (403, e.g. consumer accounts) and the buckets were made up locally: they prove nothing about the login.
+func (p *Poller) fetchQuotaSummary(ctx context.Context, acc *domain.Account) (buckets []*domain.QuotaBucket, synthetic bool, err error) {
 	url := fmt.Sprintf("%s/v1internal:retrieveUserQuotaSummary", p.cfg.BaseURL)
 	reqBody := []byte(`{}`)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBody))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create quota request: %w", err)
+		return nil, false, fmt.Errorf("failed to create quota request: %w", err)
 	}
 
 	req.Header.Set("Authorization", "Bearer "+acc.AccessToken)
@@ -383,7 +426,7 @@ func (p *Poller) fetchQuotaSummary(ctx context.Context, acc *domain.Account) ([]
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("quota HTTP request failed: %w", err)
+		return nil, false, fmt.Errorf("quota HTTP request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -405,38 +448,43 @@ func (p *Poller) fetchQuotaSummary(ctx context.Context, acc *domain.Account) ([]
 				if err2 == nil {
 					defer resp2.Body.Close()
 					if resp2.StatusCode == http.StatusOK {
-						return p.parseQuotaResponse(acc.ID, resp2.Body)
+						return withAuth(p.parseQuotaResponse(acc.ID, resp2.Body))
 					}
 				}
 			}
 		}
 		_ = p.accountRepo.UpdateStatus(ctx, acc.ID, domain.AccountStatusError)
-		return nil, fmt.Errorf("unauthorized quota request (401)")
+		return nil, false, fmt.Errorf("unauthorized quota request (401)")
 	}
 
 	if resp.StatusCode == http.StatusNotFound {
 		// Fallback to legacy :retrieveUserQuota
-		return p.fetchLegacyQuota(ctx, acc)
+		return withAuth(p.fetchLegacyQuota(ctx, acc))
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests {
 		_ = p.accountRepo.UpdateStatus(ctx, acc.ID, domain.AccountStatusExhausted)
-		return nil, fmt.Errorf("quota check received 429 RESOURCE_EXHAUSTED")
+		return nil, false, fmt.Errorf("quota check received 429 RESOURCE_EXHAUSTED")
 	}
 
 	if resp.StatusCode == http.StatusForbidden {
 		// Consumer / Standard Google account (SUBSCRIPTION_REQUIRED):
 		// Consumer accounts do not have an enterprise quota API endpoint.
 		// Maintain tracking buckets based on active/exhausted state.
-		return p.generateConsumerQuotaBuckets(ctx, acc), nil
+		return p.generateConsumerQuotaBuckets(ctx, acc), true, nil
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		bodyBytes, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("quota request returned HTTP %d: %s", resp.StatusCode, string(bodyBytes))
+		return nil, false, fmt.Errorf("quota request returned HTTP %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
-	return p.parseQuotaResponse(acc.ID, resp.Body)
+	return withAuth(p.parseQuotaResponse(acc.ID, resp.Body))
+}
+
+// withAuth tags buckets fetched from an authenticated quota API answer.
+func withAuth(b []*domain.QuotaBucket, err error) ([]*domain.QuotaBucket, bool, error) {
+	return b, false, err
 }
 
 func (p *Poller) generateConsumerQuotaBuckets(ctx context.Context, acc *domain.Account) []*domain.QuotaBucket {
